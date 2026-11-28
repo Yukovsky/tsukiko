@@ -38,6 +38,7 @@ final class PanelController: NSObject, NSWindowDelegate {
   private var outsideClickMonitor: Any?
   private var activationObserver: NSObjectProtocol?
   private var spaceObserver: NSObjectProtocol?
+  private var showTime: Date?
 
   // Ширина поповера постоянна, высота — нет: её сообщает Flutter, померив
   // содержимое. Здесь только первое значение, до первого замера.
@@ -116,7 +117,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     panel.isFloatingPanel = true
     panel.level = .popUpMenu
     panel.collectionBehavior = [
-      .canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary,
+      .canJoinAllSpaces, .ignoresCycle, .fullScreenAuxiliary,
     ]
     panel.hidesOnDeactivate = false
     panel.isOpaque = false
@@ -229,9 +230,12 @@ final class PanelController: NSObject, NSWindowDelegate {
 
   @objc private func clicked(_ sender: NSStatusBarButton) {
     let rightClick = NSApp.currentEvent?.type == .rightMouseUp
+    let isVisible = panel?.isVisible ?? false
+    let isOnActiveSpace = panel?.isOnActiveSpace ?? false
+    NSLog("[TrayPanel] clicked (rightClick: \(rightClick), isVisible: \(isVisible), onActiveSpace: \(isOnActiveSpace))")
     if rightClick {
       showMenu()
-    } else if panel?.isVisible == true {
+    } else if isVisible && isOnActiveSpace {
       hide()
     } else {
       show()
@@ -262,10 +266,21 @@ final class PanelController: NSObject, NSWindowDelegate {
   func show() {
     guard let panel, let button = statusItem?.button,
       let buttonWindow = button.window
-    else { return }
+    else {
+      NSLog("[TrayPanel] show aborted: panel or button window missing")
+      return
+    }
 
     let anchor = buttonWindow.convertToScreen(button.frame)
-    let screen = NSScreen.screens.first { $0.frame.contains(anchor.origin) } ?? NSScreen.main
+    guard anchor.midX.isFinite, anchor.minY.isFinite else {
+      NSLog("[TrayPanel] show aborted: non-finite anchor frame")
+      return
+    }
+    let anchorCenter = NSPoint(x: anchor.midX, y: anchor.midY)
+    let screen =
+      NSScreen.screens.first { $0.frame.contains(anchorCenter) }
+      ?? buttonWindow.screen
+      ?? NSScreen.main
     var x = anchor.midX - size.width / 2
     if let visible = screen?.visibleFrame {
       x = min(max(x, visible.minX + 8), visible.maxX - size.width - 8)
@@ -281,10 +296,19 @@ final class PanelController: NSObject, NSWindowDelegate {
       view.frame = content.bounds
       content.layoutSubtreeIfNeeded()
     }
+
+    showTime = Date()
+    let hostApp = NSWorkspace.shared.frontmostApplication
+    NSLog(
+      "[TrayPanel] showing at (\(Int(x)), \(Int(y))), hostApp: \(hostApp?.bundleIdentifier ?? "nil") (pid \(hostApp?.processIdentifier ?? 0))")
+
     panel.alphaValue = 0
-    panel.makeKeyAndOrderFront(nil)
-    NSApp.activate(ignoringOtherApps: true)
-    installDismissMonitors()
+    // Поднимаем панель прямо на текущее пространство (включая Fullscreen)
+    // и делаем ключевой без NSApp.activate(), чтобы macOS не переключала Space
+    // к открытому главному окну на соседнем рабочем столе.
+    panel.orderFrontRegardless()
+    panel.makeKey()
+    installDismissMonitors(hostApp: hostApp)
     NSAnimationContext.runAnimationGroup { context in
       context.duration = 0.16
       context.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -298,6 +322,8 @@ final class PanelController: NSObject, NSWindowDelegate {
 
   func hide() {
     guard let panel, panel.isVisible else { return }
+    NSLog("[TrayPanel] hide requested")
+    showTime = nil
     removeDismissMonitors()
     // Говорим сразу, а не в конце анимации: за эти 120 мс считать уже
     // нечего, а лишний кадр уровня стоит целого замера.
@@ -307,22 +333,28 @@ final class PanelController: NSObject, NSWindowDelegate {
         context.duration = 0.12
         panel.animator().alphaValue = 0
       },
-      completionHandler: {
+      completionHandler: { [weak self, weak panel] in
+        guard let panel, self?.showTime == nil else { return }
         panel.orderOut(nil)
+        NSLog("[TrayPanel] ordered out")
       })
   }
 
-  private func installDismissMonitors() {
+  private func installDismissMonitors(hostApp: NSRunningApplication?) {
     removeDismissMonitors()
     guard let panel else { return }
     let mouseEvents: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
 
     localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: mouseEvents) { [weak self, weak panel] event in
       guard let self, let panel, panel.isVisible, !self.menuOpen else { return event }
+      if let st = self.showTime, Date().timeIntervalSince(st) < 0.15 {
+        return event
+      }
       if event.window !== panel, !self.mouseIsInside(panel) {
         if self.isClickOnStatusItem() {
           return event
         }
+        NSLog("[TrayPanel] Hiding due to local click outside")
         self.hide()
       }
       return event
@@ -330,10 +362,14 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: mouseEvents) { [weak self, weak panel] event in
       guard let self, let panel, panel.isVisible, !self.menuOpen else { return }
+      if let st = self.showTime, Date().timeIntervalSince(st) < 0.15 {
+        return
+      }
       if event.windowNumber != panel.windowNumber, !self.mouseIsInside(panel) {
         if self.isClickOnStatusItem() {
           return
         }
+        NSLog("[TrayPanel] Hiding due to outside click outside")
         self.hide()
       }
     }
@@ -341,18 +377,19 @@ final class PanelController: NSObject, NSWindowDelegate {
     // Если поповер открыли поверх другого окна (в том числе в полноэкранном
     // режиме), повторная активация этого приложения не должна закрывать панель.
     // Закрываем только при переключении на третье приложение или смене пространства.
-    let hostApp = NSWorkspace.shared.frontmostApplication
     activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
       forName: NSWorkspace.didActivateApplicationNotification,
       object: nil,
       queue: .main
     ) { [weak self] notification in
       guard let self,
+        !self.menuOpen,
+        let st = self.showTime, Date().timeIntervalSince(st) > 0.35,
         let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
         app.bundleIdentifier != Bundle.main.bundleIdentifier,
-        app.processIdentifier != hostApp?.processIdentifier,
-        !self.menuOpen
+        app.processIdentifier != hostApp?.processIdentifier
       else { return }
+      NSLog("[TrayPanel] Hiding due to app activation: \(app.bundleIdentifier ?? "nil") (host was \(hostApp?.bundleIdentifier ?? "nil"))")
       self.hide()
     }
 
@@ -361,8 +398,12 @@ final class PanelController: NSObject, NSWindowDelegate {
       object: nil,
       queue: .main
     ) { [weak self] _ in
-      guard self?.menuOpen != true else { return }
-      self?.hide()
+      guard let self,
+        !self.menuOpen,
+        let st = self.showTime, Date().timeIntervalSince(st) > 0.35
+      else { return }
+      NSLog("[TrayPanel] Hiding due to active space change")
+      self.hide()
     }
   }
 
@@ -391,7 +432,10 @@ final class PanelController: NSObject, NSWindowDelegate {
 
   private func isClickOnStatusItem() -> Bool {
     guard let button = statusItem?.button, let window = button.window else { return false }
-    return window.frame.contains(NSEvent.mouseLocation)
+    let screenRect = window.convertToScreen(button.frame)
+    let mouse = NSEvent.mouseLocation
+    return screenRect.insetBy(dx: -4, dy: -4).contains(mouse)
+      || window.frame.insetBy(dx: -4, dy: -4).contains(mouse)
   }
 
   func windowDidBecomeKey(_ notification: Notification) {
