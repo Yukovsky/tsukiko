@@ -1585,12 +1585,22 @@ final class DictationBridge: NSObject {
         PageLocator.open(page, in: window)
       else { return then(false) }
       func arrived(_ tries: Int) {
-        if !pageMoved(target) {
+        // Прибыли, только когда адрес читается и совпадает: сразу после
+        // нажатия веб-область бывает без адреса, это ещё не наша страница.
+        let focus = readFocus(target.pid)
+        if let url = target.page?.url,
+          PageLocator.page(focused: focus.element, window: focus.window)?.url == url
+        {
           // Старый AX-объект поля принадлежал прежней странице: ищем новое.
-          if let role = target.fieldRole, let label = target.fieldLabel,
-            let field = PageLocator.field(in: window, role: role, label: label)
-          {
-            AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+          if target.field == .yes {
+            if let role = target.fieldRole, let label = target.fieldLabel,
+              let field = PageLocator.field(in: window, role: role, label: label)
+            {
+              AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            }
+            // Поле не нашлось и фокус не в поле (например, на нажатой ссылке):
+            // ⌘V и Enter ушли бы мимо, лучше в буфер.
+            guard readFocus(target.pid).state == .yes else { return then(false) }
           }
           settle(25)
         } else if tries == 0 {
@@ -1604,12 +1614,19 @@ final class DictationBridge: NSObject {
     // Ждём активации приложения (до ~1,5 с).
     func wait(_ tries: Int) {
       if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid {
-        if pageMoved(target) {
-          if let window = target.window { AXUIElementPerformAction(window, kAXRaiseAction as CFString) }
-          return openPage()
+        if inPlace { return settle(25) }
+        // Сначала окно цели, потом сверка страницы: впереди могло быть
+        // другое окно того же приложения, а в нашем страница прежняя.
+        if let window = target.window {
+          AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+          AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
         }
-        if !inPlace { focusField() }
-        settle(25)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+          guard let self else { return then(false) }
+          if self.pageMoved(target) { return openPage() }
+          focusField()
+          settle(25)
+        }
       } else if tries == 0 {
         then(false)
       } else {

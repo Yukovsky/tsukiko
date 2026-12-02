@@ -86,17 +86,18 @@ enum PageLocator {
       steps += 1
     }
     if let outer { return context(outer) }
-    guard let window else { return nil }
+    // Фокус есть, но не на странице (нативное приложение, адресная строка):
+    // страницы нет, окно не обходим.
+    guard focused == nil, let window else { return nil }
     // ponytail: обход вширь с потолком по узлам; веб-область у Claude и Chrome
     // на глубине ~8–10, это десятки узлов.
-    var queue = [window]
-    var seen = 0
-    while !queue.isEmpty, seen < 1000 {
-      let current = queue.removeFirst()
-      seen += 1
-      if role(current) == "AXWebArea" { return context(current) }
-      queue.append(contentsOf: children(current))
+    var page: PageContext?
+    walk(window, limit: 1000) { element, role in
+      guard role == "AXWebArea" else { return true }
+      page = context(element)
+      return false
     }
+    return page
     return nil
   }
 
