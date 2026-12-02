@@ -57,6 +57,8 @@ jobs:
           "$RUNNER_TEMP/hud-swift-test"
           swiftc macos/Runner/PasteVerification.swift tool/paste_verification_test.swift -o "$RUNNER_TEMP/paste-swift-test"
           "$RUNNER_TEMP/paste-swift-test"
+          swiftc macos/Runner/PasteContext.swift tool/page_context_test.swift -o "$RUNNER_TEMP/page-swift-test"
+          "$RUNNER_TEMP/page-swift-test"
           cmake -S tool/native-tests -B build/native-tests
           cmake --build build/native-tests --config Release
           ctest --test-dir build/native-tests -C Release --output-on-failure

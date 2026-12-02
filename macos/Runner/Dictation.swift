@@ -1310,6 +1310,24 @@ final class DictationBridge: NSObject {
     var element: AXUIElement?
     var range: CFTypeRef?
     var field: FieldState = .unknown
+    /// Вкладка или сессия внутри окна (см. [PageContext]).
+    var page: PageContext?
+    /// Роль и подпись поля: по ним находим его снова после смены страницы.
+    var fieldRole: String?
+    var fieldLabel: String?
+
+    init(pid: pid_t, window: AXUIElement?, element: AXUIElement?, field: FieldState) {
+      self.pid = pid
+      self.window = window
+      self.element = element
+      self.field = field
+      range = element.flatMap { DictationBridge.attribute($0, kAXSelectedTextRangeAttribute) }
+      page = PageLocator.page(focused: element, window: window)
+      if field == .yes, let element {
+        fieldRole = DictationBridge.attribute(element, kAXRoleAttribute) as? String
+        fieldLabel = PageLocator.label(element)
+      }
+    }
   }
 
   /// Стоит ли курсор в поле ввода. unknown — приложение ничего не
@@ -1450,9 +1468,7 @@ final class DictationBridge: NSObject {
     let focus = readFocus(app.processIdentifier)
     guard focus.state != .no else { return nil }
     return PasteTarget(
-      pid: app.processIdentifier, window: focus.window, element: focus.element,
-      range: focus.element.flatMap { Self.attribute($0, kAXSelectedTextRangeAttribute) },
-      field: focus.state)
+      pid: app.processIdentifier, window: focus.window, element: focus.element, field: focus.state)
   }
 
   private func retarget(_ id: Int, to destination: PasteTarget? = nil) {
@@ -1466,10 +1482,18 @@ final class DictationBridge: NSObject {
   /// Окно, которое не читается, не повод отказывать.
   private func targetInFront(_ target: PasteTarget) -> Bool {
     guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid else { return false }
-    guard let was = target.window,
-      let now = Self.attribute(AXUIElementCreateApplication(target.pid), kAXFocusedWindowAttribute)
-    else { return true }
-    return CFEqual(was, now)
+    if let was = target.window,
+      let now = Self.attribute(AXUIElementCreateApplication(target.pid), kAXFocusedWindowAttribute),
+      !CFEqual(was, now as! AXUIElement)
+    { return false }
+    return !pageMoved(target)
+  }
+
+  /// Окно то же, а вкладка или сессия в нём другая.
+  private func pageMoved(_ target: PasteTarget) -> Bool {
+    guard let page = target.page, page.url != nil else { return false }
+    let focus = readFocus(target.pid)
+    return page.differs(from: PageLocator.page(focused: focus.element, window: focus.window))
   }
 
   /// Запомнить место вставки. [probe] — заодно определить, поле ли это
@@ -1487,9 +1511,7 @@ final class DictationBridge: NSObject {
     func finish() {
       lastTarget += 1
       targets[lastTarget] = PasteTarget(
-        pid: pid, window: focus.window, element: focus.element,
-        range: focus.element.flatMap { Self.attribute($0, kAXSelectedTextRangeAttribute) },
-        field: focus.state)
+        pid: pid, window: focus.window, element: focus.element, field: focus.state)
       // Dart освобождает цель при завершении или отмене задания.
       reply(probe ? ["id": lastTarget, "field": focus.state.rawValue] : lastTarget)
     }
@@ -1552,9 +1574,40 @@ final class DictationBridge: NSObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { settle(tries - 1) }
       }
     }
+    // Вкладка или сессия сменилась: открываем прежнюю ссылкой из того же
+    // окна (боковая панель Claude, вкладки браузера) и ждём её до ~2 с.
+    // Не вышло — then(false), и Dart положит текст в буфер.
+    func openPage() {
+      let root = AXUIElementCreateApplication(target.pid)
+      guard let page = target.page,
+        let window = target.window
+          ?? Self.attribute(root, kAXFocusedWindowAttribute).map({ $0 as! AXUIElement }),
+        PageLocator.open(page, in: window)
+      else { return then(false) }
+      func arrived(_ tries: Int) {
+        if !pageMoved(target) {
+          // Старый AX-объект поля принадлежал прежней странице: ищем новое.
+          if let role = target.fieldRole, let label = target.fieldLabel,
+            let field = PageLocator.field(in: window, role: role, label: label)
+          {
+            AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+          }
+          settle(25)
+        } else if tries == 0 {
+          then(false)
+        } else {
+          DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { arrived(tries - 1) }
+        }
+      }
+      arrived(40)
+    }
     // Ждём активации приложения (до ~1,5 с).
     func wait(_ tries: Int) {
       if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid {
+        if pageMoved(target) {
+          if let window = target.window { AXUIElementPerformAction(window, kAXRaiseAction as CFString) }
+          return openPage()
+        }
         if !inPlace { focusField() }
         settle(25)
       } else if tries == 0 {
@@ -1664,17 +1717,22 @@ final class DictationBridge: NSObject {
   private struct FrontWindow {
     let pid: pid_t
     let window: AXUIElement?
+    /// Вкладка или сессия: Enter не должен уйти в другую внутри того же окна.
+    let page: PageContext?
 
     static func current() -> FrontWindow? {
       guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
       let root = AXUIElementCreateApplication(app.processIdentifier)
+      let window = DictationBridge.attribute(root, kAXFocusedWindowAttribute).map { $0 as! AXUIElement }
+      let focused = DictationBridge.attribute(root, kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
       return FrontWindow(
-        pid: app.processIdentifier,
-        window: DictationBridge.attribute(root, kAXFocusedWindowAttribute).map { $0 as! AXUIElement })
+        pid: app.processIdentifier, window: window,
+        page: PageLocator.page(focused: focused, window: window))
     }
 
     func sameAs(_ other: FrontWindow) -> Bool {
       guard pid == other.pid else { return false }
+      if page?.differs(from: other.page) == true { return false }
       guard let a = window, let b = other.window else { return true }
       return CFEqual(a, b)
     }
