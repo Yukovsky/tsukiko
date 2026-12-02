@@ -56,9 +56,9 @@ void main() {
     });
   });
 
-  group('macOS: tsukiko-media', () {
-    final run =
-        Platform.isMacOS && Process.runSync('which', ['swiftc']).exitCode == 0;
+  final run =
+      Platform.isMacOS && Process.runSync('which', ['swiftc']).exitCode == 0;
+  group('macOS: tsukiko-media', skip: run ? false : 'нужны macOS и swiftc', () {
     late Directory tmp;
     late String helper;
 

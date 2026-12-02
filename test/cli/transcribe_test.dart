@@ -254,16 +254,19 @@ void main() {
       expect(p.tracks.map((c) => c.name), ['Микрофон', '']);
     });
 
-    group('свой ход по дорожкам', () {
-      late Directory tmp;
-      setUp(() {
-        tmp = Directory.systemTemp.createTempSync('tsukiko-cli-tracks');
-        fakeProcesses = const [];
-        // Движок падает, если его WAV уже убрали: так видно, что папку
-        // с дорожками удалили до распознавания.
-        final engine = File(os.join(os.engineDir, 'tsukiko-recognizer'));
-        engine.parent.createSync(recursive: true);
-        engine.writeAsStringSync('''#!/bin/sh
+    group(
+      'свой ход по дорожкам',
+      skip: Platform.isWindows ? 'движок подменён shell-скриптом' : false,
+      () {
+        late Directory tmp;
+        setUp(() {
+          tmp = Directory.systemTemp.createTempSync('tsukiko-cli-tracks');
+          fakeProcesses = const [];
+          // Движок падает, если его WAV уже убрали: так видно, что папку
+          // с дорожками удалили до распознавания.
+          final engine = File(os.join(os.engineDir, 'tsukiko-recognizer'));
+          engine.parent.createSync(recursive: true);
+          engine.writeAsStringSync('''#!/bin/sh
 while [ \$# -gt 0 ]; do
   case "\$1" in -of) shift; OF="\$1";; esac
   LAST="\$1"; shift
@@ -271,55 +274,61 @@ done
 [ -f "\$LAST" ] || exit 3
 printf '{"result":{"language":"ru"},"transcription":[{"offsets":{"from":0,"to":1000},"text":" said %s"}]}' "\$(basename "\$LAST" .wav)" > "\$OF.json"
 ''');
-        Process.runSync('chmod', ['+x', engine.path]);
-        fakeExport = (src, numbers, dir, _) async {
-          for (final n in numbers) {
-            writeWav(
-              os.join(dir, 'track$n.wav'),
-              seconds: n == 3 ? 0 : 1,
-              hz: 200.0 * n,
-            );
-          }
-        };
-      });
-      tearDown(() => tmp.deleteSync(recursive: true));
+          Process.runSync('chmod', ['+x', engine.path]);
+          fakeExport = (src, numbers, dir, _) async {
+            for (final n in numbers) {
+              writeWav(
+                os.join(dir, 'track$n.wav'),
+                seconds: n == 3 ? 0 : 1,
+                hz: 200.0 * n,
+              );
+            }
+          };
+        });
+        tearDown(() => tmp.deleteSync(recursive: true));
 
-      final info = MediaInfo(
-        durationMs: 1000,
-        tracks: [
-          for (var i = 1; i <= 3; i++) AudioTrack(number: i, channels: 2),
-        ],
-      );
-      const opts = RunOptions(model: '/m.bin', lang: 'ru', threads: 2);
-
-      test('mix: смешанный WAV доживает до движка', () async {
-        final t = await transcribeTracks(
-          '/a.mp4',
-          parseTracksSpec('mix', info),
-          opts,
-          (_) {},
+        final info = MediaInfo(
+          durationMs: 1000,
+          tracks: [
+            for (var i = 1; i <= 3; i++) AudioTrack(number: i, channels: 2),
+          ],
         );
-        expect(t.segments.single.text, 'said mix');
-      });
+        const opts = RunOptions(model: '/m.bin', lang: 'ru', threads: 2);
 
-      test('по дорожкам: пустая пропускается', () async {
-        final t = await transcribeTracks(
-          '/a.mp4',
-          parseTracksSpec('1:А,2:Б,3:В', info),
-          opts,
-          (_) {},
-        );
-        expect(t.tracks.map((k) => k.name), ['А', 'Б']);
-        expect(t.segments.map((s) => s.track), [1, 2]);
-      });
+        test('mix: смешанный WAV доживает до движка', () async {
+          final t = await transcribeTracks(
+            '/a.mp4',
+            parseTracksSpec('mix', info),
+            opts,
+            (_) {},
+          );
+          expect(t.segments.single.text, 'said mix');
+        });
 
-      test('все выбранные дорожки пусты: ошибка про тишину', () async {
-        expect(
-          transcribeTracks('/a.mp4', parseTracksSpec('3', info), opts, (_) {}),
-          throwsA(predicate((e) => '$e'.contains('тишина'))),
-        );
-      });
-    });
+        test('по дорожкам: пустая пропускается', () async {
+          final t = await transcribeTracks(
+            '/a.mp4',
+            parseTracksSpec('1:А,2:Б,3:В', info),
+            opts,
+            (_) {},
+          );
+          expect(t.tracks.map((k) => k.name), ['А', 'Б']);
+          expect(t.segments.map((s) => s.track), [1, 2]);
+        });
+
+        test('все выбранные дорожки пусты: ошибка про тишину', () async {
+          expect(
+            transcribeTracks(
+              '/a.mp4',
+              parseTracksSpec('3', info),
+              opts,
+              (_) {},
+            ),
+            throwsA(predicate((e) => '$e'.contains('тишина'))),
+          );
+        });
+      },
+    );
   });
 }
 

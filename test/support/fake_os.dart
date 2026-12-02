@@ -182,7 +182,7 @@ class _TempOs implements Os {
 
   @override
   Future<MediaInfo?> probeAudio(String src) =>
-      fakeProbe != null ? fakeProbe!(src) : _real.probeAudio(src);
+      fakeProbe != null ? fakeProbe!(src) : Future.value(null);
 
   @override
   Future<void> exportTracks(
