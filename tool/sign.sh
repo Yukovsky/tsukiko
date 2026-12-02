@@ -206,6 +206,13 @@ if [ "$CLI_RC" -ge 128 ]; then
   echo "tsukiko-transcribe не запускается после подписи (код $CLI_RC)." >&2
   exit 1
 fi
+# Помощник дорожек тоже: без аргументов он печатает подсказку и выходит с 2.
+MEDIA_RC=0
+"$APP/Contents/Helpers/tsukiko-media" >/dev/null 2>&1 || MEDIA_RC=$?
+if [ "$MEDIA_RC" -ge 128 ]; then
+  echo "tsukiko-media не запускается после подписи (код $MEDIA_RC)." >&2
+  exit 1
+fi
 SIGN_DETAILS=$(codesign -dv "$APP" 2>&1)
 if [ -n "$CI" ] && printf '%s\n' "$SIGN_DETAILS" | grep -q 'Signature=adhoc'; then
   echo "Официальная macOS-сборка не может иметь ad-hoc подпись." >&2
