@@ -125,6 +125,10 @@ class QueueState extends Equatable {
   /// Запись, чью расшифровку показывает окно.
   Job? get current => lead;
 
+  /// Запись, для которой ждут выбора дорожек. Окно показывается, пока она есть.
+  Job? get trackPrompt =>
+      jobs.where((j) => j.tracks?.pending ?? false).firstOrNull;
+
   QueueState copyWith({
     List<Job>? jobs,
     Set<Job>? selected,

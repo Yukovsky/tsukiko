@@ -512,6 +512,20 @@ class WindowsOs implements Os {
   ///
   /// Ошибку конвертации показываем явно: MP4 нельзя передавать движку как WAV.
   @override
+  Future<MediaInfo?> probeAudio(String src) async => null;
+
+  @override
+  Future<void> exportTracks(
+    String src,
+    List<int> numbers,
+    String dir, {
+    void Function(double share)? onProgress,
+  }) => throw UnsupportedError('exportTracks');
+
+  @override
+  Future<Process> playWav(String wav) => throw UnsupportedError('playWav');
+
+  @override
   Future<String> toWav(String src, String dst) async {
     final bundledFfmpeg = join(engineDir, 'ffmpeg.exe');
     final systemFfmpeg = findExecutable('ffmpeg');

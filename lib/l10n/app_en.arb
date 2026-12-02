@@ -952,5 +952,13 @@
   "ownVoiceSoft": "Lenient",
   "ownVoiceNormal": "Normal",
   "ownVoiceStrict": "Strict",
-  "hintOwnVoiceStrictness": "Stricter lets less of others through but sometimes cuts your own words. Lenient keeps your words but lets more of others in."
+  "hintOwnVoiceStrictness": "Stricter lets less of others through but sometimes cuts your own words. Lenient keeps your words but lets more of others in.",
+  "trackDefaultName": "Track {n}",
+  "@trackDefaultName": {"placeholders": {"n": {"type": "int"}}},
+  "jobDetailTrackOf": "Track {n} of {total}: {name}",
+  "@jobDetailTrackOf": {"placeholders": {"n": {"type": "int"}, "total": {"type": "int"}, "name": {"type": "String"}}},
+  "jobDetailTracksPreparing": "Preparing tracks… {percent}%",
+  "@jobDetailTracksPreparing": {"placeholders": {"percent": {"type": "int"}}},
+  "statusTracksUnreadable": "Couldn't read the tracks of “{name}”, the first one will be transcribed",
+  "@statusTracksUnreadable": {"placeholders": {"name": {"type": "String"}}}
 }

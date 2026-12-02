@@ -201,6 +201,20 @@ class MacOs implements Os {
   /// Штатный afconvert, ffmpeg не нужен. whisper-cli сам читает только
   /// wav/mp3/ogg-vorbis/flac и падает на opus, поэтому перекладываем всегда.
   @override
+  Future<MediaInfo?> probeAudio(String src) async => null;
+
+  @override
+  Future<void> exportTracks(
+    String src,
+    List<int> numbers,
+    String dir, {
+    void Function(double share)? onProgress,
+  }) => throw UnsupportedError('exportTracks');
+
+  @override
+  Future<Process> playWav(String wav) => throw UnsupportedError('playWav');
+
+  @override
   Future<String> toWav(String src, String dst) async {
     try {
       final r = await Process.run(

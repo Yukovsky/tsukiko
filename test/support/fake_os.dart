@@ -157,6 +157,20 @@ class _TempOs implements Os {
   Future<String> toWav(String src, String dst) => _real.toWav(src, dst);
 
   @override
+  Future<MediaInfo?> probeAudio(String src) => _real.probeAudio(src);
+
+  @override
+  Future<void> exportTracks(
+    String src,
+    List<int> numbers,
+    String dir, {
+    void Function(double share)? onProgress,
+  }) => _real.exportTracks(src, numbers, dir, onProgress: onProgress);
+
+  @override
+  Future<Process> playWav(String wav) => _real.playWav(wav);
+
+  @override
   bool isAlive(int pid) => _real.isAlive(pid);
 
   @override

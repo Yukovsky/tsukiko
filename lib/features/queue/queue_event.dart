@@ -1,6 +1,7 @@
 import 'package:equatable/equatable.dart';
 
 import '../../core/models.dart';
+import '../../core/tracks.dart';
 import '../../core/transcript.dart';
 import '../../core/whisper.dart';
 import '../../core/vocabulary.dart';
@@ -24,11 +25,54 @@ sealed class QueueEvent extends Equatable {
 /// Добавить файлы. Папки разворачиваются, готовые расшифровки открываются,
 /// чужие расширения отбрасываются с объяснением.
 class FilesAdded extends QueueEvent {
-  const FilesAdded(this.paths);
+  const FilesAdded(this.paths, {this.askTracks = true});
   final Iterable<String> paths;
 
+  /// Показывать ли окно выбора дорожек. API передаёт false.
+  final bool askTracks;
+
   @override
-  List<Object?> get props => [paths];
+  List<Object?> get props => [paths, askTracks];
+}
+
+/// Человек выбрал дорожки в окне.
+class TracksChosen extends QueueEvent {
+  const TracksChosen(this.path, this.plan);
+  final String path;
+  final TrackPlan plan;
+
+  @override
+  List<Object?> get props => [path, plan];
+}
+
+/// Окно выбора дорожек закрыли отменой: запись убирается.
+class TracksDismissed extends QueueEvent {
+  const TracksDismissed(this.path);
+  final String path;
+
+  @override
+  List<Object?> get props => [path];
+}
+
+/// Переименовать дорожку готовой расшифровки.
+class TrackRenamed extends QueueEvent {
+  const TrackRenamed(this.job, this.number, this.name);
+  final Job job;
+  final int number;
+  final String name;
+
+  @override
+  List<Object?> get props => [job.path, number, name];
+}
+
+/// Внутреннее: подготовка дорожек сдвинулась или закончилась.
+class TracksPrepared extends QueueEvent {
+  const TracksPrepared(this.path, this.setup);
+  final String path;
+  final TrackSetup setup;
+
+  @override
+  List<Object?> get props => [path, setup];
 }
 
 /// Открыть готовую расшифровку как запись очереди.

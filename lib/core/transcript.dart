@@ -261,6 +261,9 @@ String stripSilenceHallucinations(String text) {
 
 class Segment {
   final int from, to;
+
+  /// Номер дорожки файла, из которой фрагмент. null у записи без дорожек.
+  final int? track;
   final String text;
   final List<TextReplacement> replacements;
 
@@ -280,6 +283,7 @@ class Segment {
     this.replacements = const [],
     this.speaker,
     this.overlap = false,
+    this.track,
   });
 
   /// Тот же фрагмент с другим текстом. Через него идут все пересборки:
@@ -293,6 +297,7 @@ class Segment {
     replacements: replacements,
     speaker: speaker,
     overlap: overlap,
+    track: track,
   );
 
   /// Отдать фрагмент другому голосу. null — снять голос.
@@ -303,6 +308,7 @@ class Segment {
     replacements: replacements,
     speaker: speaker,
     overlap: overlap ?? this.overlap,
+    track: track,
   );
 
   Segment applyCommands(Iterable<TextCommand> commands) {
@@ -318,6 +324,23 @@ class Segment {
   Segment undoReplacement(int index) {
     final result = undoTextReplacement(CommandText(text, replacements), index);
     return withText(result.text, result.replacements);
+  }
+}
+
+/// Дорожка файла в расшифровке: номер и имя, которое дал человек.
+class TranscriptTrack {
+  const TranscriptTrack(this.number, this.name);
+  final int number;
+  final String name;
+
+  Map<String, Object> toJson() => {'number': number, 'name': name};
+
+  static TranscriptTrack? fromJson(Object? v) {
+    if (v is! Map || v['number'] is! num) return null;
+    return TranscriptTrack(
+      (v['number'] as num).toInt(),
+      (v['name'] ?? '').toString(),
+    );
   }
 }
 
@@ -338,7 +361,11 @@ class Transcript {
     this.segments, {
     this.speakers = const [],
     this.diarization,
+    this.tracks = const [],
   });
+
+  /// Дорожки файла с именами. Пусто у записи без дорожек.
+  final List<TranscriptTrack> tracks;
 
   /// Подписывать ли реплики. Один голос — это «как без режима»: подпись
   /// «Голос 1» у каждой строки только мешала бы читать.
@@ -348,18 +375,43 @@ class Transcript {
     List<Segment>? segments,
     List<SpeakerInfo>? speakers,
     DiarizationInfo? diarization,
+    List<TranscriptTrack>? tracks,
     bool clearSpeakers = false,
   }) => Transcript(
     lang,
     segments ?? this.segments,
     speakers: clearSpeakers ? const [] : (speakers ?? this.speakers),
     diarization: clearSpeakers ? null : (diarization ?? this.diarization),
+    tracks: tracks ?? this.tracks,
   );
 
   /// Имя голоса для подписи. Неизвестная метка — сама метка: лучше
   /// «S7», чем молча потерянная подпись.
   String speakerName(String id) =>
       speakers.where((s) => s.id == id).firstOrNull?.name ?? id;
+
+  /// Имя дорожки; неизвестная — «Дорожка N».
+  String trackName(int number) {
+    final name = tracks.where((t) => t.number == number).firstOrNull?.name;
+    return name == null || name.isEmpty ? 'Дорожка $number' : name;
+  }
+
+  /// Голоса с готовыми подписями: 't2' → имя дорожки, 't2:S1' →
+  /// «Discord · S1». Без дорожек это те же [speakers].
+  List<SpeakerInfo> get displaySpeakers {
+    if (tracks.isEmpty) return speakers;
+    return [
+      for (final v in speakers)
+        v.copyWith(name: _trackLabel(v)),
+    ];
+  }
+
+  String _trackLabel(SpeakerInfo v) {
+    final m = RegExp(r'^t(\d+)(?::(.*))?$').firstMatch(v.id);
+    if (m == null) return v.name;
+    final track = trackName(int.parse(m.group(1)!));
+    return m.group(2) == null ? track : '$track · ${v.name}';
+  }
 
   Transcript applyVocabulary(Iterable<VocabularyItem> items) {
     final matcher = VocabularyMatcher(items);
@@ -455,7 +507,8 @@ List<Segment> collapseRepeats(List<Segment> segs) {
     var j = i + 1;
     while (j < segs.length &&
         segs[j].text == segs[i].text &&
-        segs[j].speaker == segs[i].speaker) {
+        segs[j].speaker == segs[i].speaker &&
+        segs[j].track == segs[i].track) {
       j++;
     }
     final run = j - i;
@@ -467,6 +520,7 @@ List<Segment> collapseRepeats(List<Segment> segs) {
               segs[i].text,
               speaker: segs[i].speaker,
               overlap: segs[i].overlap,
+              track: segs[i].track,
             )
           : segs[i],
     );
@@ -519,6 +573,7 @@ Transcript _parseOwnJson(Map<String, dynamic> data) {
           raw['text'] as String,
           speaker: raw['speaker'] as String?,
           overlap: raw['overlap'] == true,
+          track: (raw['track'] as num?)?.toInt(),
         ),
   ];
   final speakers = [
@@ -530,6 +585,10 @@ Transcript _parseOwnJson(Map<String, dynamic> data) {
     segs,
     speakers: speakers,
     diarization: DiarizationInfo.fromJson(data['diarization']),
+    tracks: [
+      for (final raw in (data['tracks'] as List? ?? const []))
+        ?TranscriptTrack.fromJson(raw),
+    ],
   );
 }
 
@@ -968,15 +1027,19 @@ String renderVtt(List<Segment> segs, {List<SpeakerInfo> speakers = const []}) {
 
 String renderJson(Transcript t) {
   final voices = t.hasSpeakers;
+  final labels = {for (final v in t.displaySpeakers) v.id: v.name};
   return const JsonEncoder.withIndent('  ').convert({
     'language': t.lang,
+    if (t.tracks.isNotEmpty) 'tracks': [for (final k in t.tracks) k.toJson()],
     'segments': [
       for (final s in t.segments)
         {
           'from': s.from,
           'to': s.to,
           'text': s.text,
+          if (s.track != null) 'track': s.track,
           if (voices) 'speaker': s.speaker,
+          if (voices && labels.containsKey(s.speaker)) 'label': labels[s.speaker],
           if (voices) 'overlap': s.overlap,
         },
     ],
@@ -1067,17 +1130,17 @@ String renderAs(
   String name = '',
   String? markdownHeader,
 }) => switch (f.id) {
-  'txt' => renderPlain(t.segments, false, speakers: t.speakers),
-  'txt-ts' => renderPlain(t.segments, true, speakers: t.speakers),
-  'srt' => renderSrt(t.segments, speakers: t.speakers),
-  'vtt' => renderVtt(t.segments, speakers: t.speakers),
+  'txt' => renderPlain(t.segments, false, speakers: t.displaySpeakers),
+  'txt-ts' => renderPlain(t.segments, true, speakers: t.displaySpeakers),
+  'srt' => renderSrt(t.segments, speakers: t.displaySpeakers),
+  'vtt' => renderVtt(t.segments, speakers: t.displaySpeakers),
   'md' => renderMarkdown(
     markdownHeader ?? '# $name\n\n',
     t.segments,
-    speakers: t.speakers,
+    speakers: t.displaySpeakers,
   ),
   'json' => renderJson(t),
-  _ => renderPlain(t.segments, false, speakers: t.speakers),
+  _ => renderPlain(t.segments, false, speakers: t.displaySpeakers),
 };
 
 // Настройки живут в lib/settings.dart: им нужен dart:ui ради очереди

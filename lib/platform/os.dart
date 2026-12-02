@@ -42,6 +42,91 @@ const bundleId = 'app.yuko.tsukiko';
 /// процесса у двух копий одной программы одинаковое, аргументы — нет.
 typedef ProcListing = ({int pid, int rssKb, String args});
 
+/// Один звуковой поток файла.
+class AudioTrack {
+  const AudioTrack({
+    required this.number,
+    required this.channels,
+    this.sampleRate = 0,
+    this.codec = '',
+    this.title,
+    this.handler,
+    this.language,
+  });
+
+  /// 1, 2, 3: порядок среди звуковых потоков файла (ffmpeg 0:a:number-1).
+  final int number;
+  final int channels;
+  final int sampleRate;
+  final String codec;
+
+  /// Тег title; OBS его не пишет.
+  final String? title;
+
+  /// handler_name; на macOS null.
+  final String? handler;
+  final String? language;
+
+  Map<String, Object?> toJson() => {
+    'number': number,
+    'channels': channels,
+    'sampleRate': sampleRate,
+    'codec': codec,
+    'title': title,
+    'handler': handler,
+    'language': language,
+  };
+
+  static AudioTrack fromJson(Map<String, Object?> j) => AudioTrack(
+    number: (j['number'] as num?)?.toInt() ?? 1,
+    channels: (j['channels'] as num?)?.toInt() ?? 1,
+    sampleRate: (j['sampleRate'] as num?)?.toInt() ?? 0,
+    codec: (j['codec'] as String?) ?? '',
+    title: j['title'] as String?,
+    handler: j['handler'] as String?,
+    language: j['language'] as String?,
+  );
+}
+
+/// Что внутри файла со звуком: длительность и дорожки.
+class MediaInfo {
+  const MediaInfo({
+    required this.durationMs,
+    required this.tracks,
+    this.encoder,
+  });
+  final int durationMs;
+  final List<AudioTrack> tracks;
+
+  /// Тег encoder контейнера («OBS Studio (32.0.4)»).
+  final String? encoder;
+
+  /// encoder или любой handler содержит «OBS».
+  bool get fromObs =>
+      (encoder?.contains('OBS') ?? false) ||
+      tracks.any((t) => t.handler?.contains('OBS') ?? false);
+
+  /// Ключ схемы «Запомнить»: `3|2,2,2|OBS Audio Handler,…`.
+  String get schemeKey =>
+      '${tracks.length}|${tracks.map((t) => t.channels).join(',')}|'
+      '${tracks.map((t) => t.handler ?? '').join(',')}';
+
+  Map<String, Object?> toJson() => {
+    'durationMs': durationMs,
+    'encoder': encoder,
+    'tracks': [for (final t in tracks) t.toJson()],
+  };
+
+  static MediaInfo fromJson(Map<String, Object?> j) => MediaInfo(
+    durationMs: (j['durationMs'] as num?)?.toInt() ?? 0,
+    encoder: j['encoder'] as String?,
+    tracks: [
+      for (final t in (j['tracks'] as List? ?? const []))
+        AudioTrack.fromJson((t as Map).cast<String, Object?>()),
+    ],
+  );
+}
+
 abstract class Os {
   /// Какая это система: 'macos' или 'windows'.
   ///
@@ -231,6 +316,22 @@ abstract class Os {
   /// без пересчёта. Не осилили — возвращаем исходник как есть, пусть
   /// whisper попробует сам.
   Future<String> toWav(String src, String dst);
+
+  /// Звуковые дорожки файла. null: прочитать не вышло, работаем по-старому.
+  Future<MediaInfo?> probeAudio(String src);
+
+  /// Выложить дорожки [numbers] в `[dir]/track<N>.wav` (16 кГц, моно, PCM
+  /// 16 бит, простой заголовок WAVE_FORMAT_PCM) за один проход по файлу.
+  /// [onProgress] получает долю 0..1. Не вышло: StateError.
+  Future<void> exportTracks(
+    String src,
+    List<int> numbers,
+    String dir, {
+    void Function(double share)? onProgress,
+  });
+
+  /// Проиграть WAV отдельным процессом. Остановить: kill() у результата.
+  Future<Process> playWav(String wav);
 
   // ── процессы ──────────────────────────────────────────────────────────────
 

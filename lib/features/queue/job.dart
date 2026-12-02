@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:equatable/equatable.dart';
 
+import '../../core/tracks.dart';
 import '../../core/transcript.dart';
 import '../../core/whisper.dart';
 import '../../platform/os.dart';
@@ -27,6 +28,8 @@ class Job extends Equatable {
     this.startedAt,
     this.took,
     this.resumeFrom = 0,
+    this.tracks,
+    this.trackParts = const [],
   });
 
   final File file;
@@ -81,6 +84,12 @@ class Job extends Equatable {
   /// а досчитывать незачем то, что уже посчитано.
   final int resumeFrom;
 
+  /// Дорожки файла и выбор человека. null у обычной записи.
+  final TrackSetup? tracks;
+
+  /// Готовые дорожки текущего прохода, в памяти.
+  final List<Transcript> trackParts;
+
   String get path => file.path;
   String get name => os.basename(file.path);
   bool get active =>
@@ -118,10 +127,13 @@ class Job extends Equatable {
     DateTime? startedAt,
     Duration? took,
     int? resumeFrom,
+    TrackSetup? tracks,
+    List<Transcript>? trackParts,
     // Обнулять поля иначе нечем: `null` в именованном параметре
     // не отличить от «не передали».
     bool clearDetail = false,
     bool clearOverrides = false,
+    bool clearTracks = false,
   }) => Job(
     file,
     imported: imported,
@@ -137,6 +149,8 @@ class Job extends Equatable {
     startedAt: startedAt ?? this.startedAt,
     took: took ?? this.took,
     resumeFrom: resumeFrom ?? this.resumeFrom,
+    tracks: clearTracks ? null : (tracks ?? this.tracks),
+    trackParts: trackParts ?? this.trackParts,
   );
 
   /// Записать ещё один распознанный фрагмент.
@@ -154,7 +168,7 @@ class Job extends Equatable {
   }
 
   /// Забыть результат и встать обратно в очередь — «распознать заново».
-  Job get reset => Job(file, imported: imported, overrides: overrides);
+  Job get reset => Job(file, imported: imported, overrides: overrides, tracks: tracks);
 
   /// Файл — то, чем запись отличается от соседки: в очереди он уникален.
   /// Остальное входит в сравнение, чтобы перерисовка замечала перемены.
@@ -174,5 +188,7 @@ class Job extends Equatable {
     startedAt,
     took,
     resumeFrom,
+    tracks,
+    trackParts,
   ];
 }

@@ -1940,5 +1940,13 @@
   "ownVoiceSoft": "Мягко",
   "ownVoiceNormal": "Обычно",
   "ownVoiceStrict": "Строго",
-  "hintOwnVoiceStrictness": "Строже — меньше чужого, но иногда режется своё. Мягче — своё не теряется, но пролезает больше чужого."
+  "hintOwnVoiceStrictness": "Строже — меньше чужого, но иногда режется своё. Мягче — своё не теряется, но пролезает больше чужого.",
+  "trackDefaultName": "Дорожка {n}",
+  "@trackDefaultName": {"placeholders": {"n": {"type": "int"}}},
+  "jobDetailTrackOf": "Дорожка {n} из {total}: {name}",
+  "@jobDetailTrackOf": {"placeholders": {"n": {"type": "int"}, "total": {"type": "int"}, "name": {"type": "String"}}},
+  "jobDetailTracksPreparing": "Готовлю дорожки… {percent}%",
+  "@jobDetailTracksPreparing": {"placeholders": {"percent": {"type": "int"}}},
+  "statusTracksUnreadable": "Не удалось прочитать дорожки «{name}», будет распознана первая",
+  "@statusTracksUnreadable": {"placeholders": {"name": {"type": "String"}}}
 }
