@@ -54,7 +54,7 @@
 
 ### 1.5 «Запомнить для записей из OBS»
 
-- Ключ схемы: `"<число дорожек>|<каналы через запятую>|<handler_name через запятую>"`, например `3|2,2,2|OBS Audio Handler,OBS Audio Handler,OBS Audio Handler`. На macOS AVFoundation `handler_name` не отдаёт, там на его месте пусто: ключ получается `3|2,2,2|,,`. Ложное совпадение ничего не стоит: окно всё равно показывается, просто заполненным.
+- Ключ схемы: `"<obs|file>|<число дорожек>|<каналы через запятую>|<handler_name через запятую>"`, например `obs|3|2,2,2|OBS Audio Handler,OBS Audio Handler,OBS Audio Handler`. Метка `obs` ставится, если в `encoder` или `handler_name` есть «OBS»: схема записи OBS не ложится на чужой файл с теми же дорожками. AVFoundation `handler_name` не отдаёт, поэтому `tsukiko-media` читает его сам из атомов `hdlr` в `moov` (MP4/MOV), и ключ на macOS совпадает с Windows. Ложное совпадение ничего не стоит: окно всё равно показывается, просто заполненным.
 - Хранится в `settings.json` полем `trackSchemes: { "<ключ>": <TrackPlan.toJson()> }`. Пишет очередь через `Settings.save`, как остальные настройки.
 - При «Расшифровать» с отмеченным чекбоксом схема записывается; со снятым удаляется, если была.
 
@@ -159,7 +159,7 @@ class AudioTrack {
   final int sampleRate;
   final String codec;
   final String? title;   // тег title; OBS его не пишет
-  final String? handler; // handler_name; на macOS null
+  final String? handler; // handler_name; на macOS из атома hdlr (MP4/MOV)
   final String? language;
   Map<String, Object?> toJson();
   static AudioTrack fromJson(Map<String, Object?> j);
@@ -195,7 +195,7 @@ Future<Process> playWav(String wav);
 
 - Исходник `macos/Media/tsukiko_media.swift` (в цель Runner не входит, `project.pbxproj` не трогаем).
 - Сборка в `tool/sign.sh`: `swiftc -O -target arm64-apple-macos13` и `-target x86_64-apple-macos13`, `lipo -create` в `$APP/Contents/Helpers/tsukiko-media`. Подпись подхватит существующий `find Helpers -perm -111`.
-- `tsukiko-media probe <file>`: stdout JSON `{"durationMs":…, "encoder":…, "tracks":[{"number":1,"channels":2,"sampleRate":48000,"codec":"aac","title":null,"handler":null,"language":"und"}]}`. `AVURLAsset.loadTracks(withMediaType: .audio)`, каналы из `formatDescriptions`, `title` и `encoder` из метаданных. Код выхода 0, иначе 2 и текст в stderr.
+- `tsukiko-media probe <file>`: stdout JSON `{"durationMs":…, "encoder":…, "tracks":[{"number":1,"channels":2,"sampleRate":48000,"codec":"aac","title":null,"handler":"OBS Audio Handler","language":"und"}]}`. `AVURLAsset.loadTracks(withMediaType: .audio)`, каналы из `formatDescriptions`, `title` и `encoder` из метаданных, `handler` из атомов `hdlr` звуковых `trak` (читается только `moov`). Код выхода 0, иначе 2 и текст в stderr.
 - `tsukiko-media export <file> <dir> <n1,n2,…>`: один `AVAssetReader`, по `AVAssetReaderAudioMixOutput(audioTracks: [track])` на дорожку (он сводит каналы в моно), настройки вывода: LinearPCM, 16000 Гц, 1 канал, 16 бит, little-endian, не float. Выходы читаются по кругу (`copyNextSampleBuffer` по очереди), иначе читатель встаёт. В stderr строки `progress=0.42`. Заголовок WAV пишется в начале, размеры дописываются в конце.
 - `os_macos.dart` ищет помощник: `Platform.environment['TSUKIKO_MEDIA']` (тесты и отладка), затем `join(engineDir, 'tsukiko-media')`, затем `findExecutable('tsukiko-media')`. Не нашёл: `probeAudio` отдаёт null.
 - `playWav`: `Process.start('/usr/bin/afplay', [wav])`.

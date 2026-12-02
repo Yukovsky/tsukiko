@@ -60,9 +60,13 @@ void main() {
       expect(info.fromObs, isTrue);
       expect(
         info.schemeKey,
-        '3|2,2,2|OBS Audio Handler,OBS Audio Handler,OBS Audio Handler',
+        'obs|3|2,2,2|OBS Audio Handler,OBS Audio Handler,OBS Audio Handler',
       );
-      expect(_info().schemeKey, '3|2,2,2|,,');
+      expect(_info().schemeKey, 'obs|3|2,2,2|,,');
+      // Схема записи OBS не ложится на чужой файл с теми же дорожками.
+      final other = MediaInfo(durationMs: 1, tracks: _info().tracks);
+      expect(other.fromObs, isFalse);
+      expect(other.schemeKey, 'file|3|2,2,2|,,');
     });
   });
 

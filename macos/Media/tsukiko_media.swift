@@ -37,11 +37,71 @@ func metadataString(_ items: [AVMetadataItem], _ id: AVMetadataIdentifier) async
     return nil
 }
 
+/// handler_name звуковых дорожек MP4/MOV по порядку trak (AVFoundation его не отдаёт).
+/// Читается только атом moov (он маленький), сам файл не читается целиком.
+/// Не MP4 или что-то не так: пустой список.
+func soundHandlers(_ url: URL) -> [String] {
+    guard let fh = try? FileHandle(forReadingFrom: url) else { return [] }
+    defer { try? fh.close() }
+    let size = (try? fh.seekToEnd()) ?? 0
+    var pos: UInt64 = 0
+    var moov: Data?
+    while pos + 8 <= size, moov == nil {
+        try? fh.seek(toOffset: pos)
+        guard let head = try? fh.read(upToCount: 16), head.count >= 8 else { return [] }
+        var len = UInt64(head.prefix(4).reduce(UInt32(0)) { $0 << 8 | UInt32($1) })
+        let type = String(bytes: head[4..<8], encoding: .ascii) ?? ""
+        var hdr: UInt64 = 8
+        if len == 1, head.count >= 16 {
+            len = head[8..<16].reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+            hdr = 16
+        } else if len == 0 {
+            len = size - pos
+        }
+        guard len >= hdr else { return [] }
+        if type == "moov" {
+            guard len - hdr < 256 << 20 else { return [] }
+            try? fh.seek(toOffset: pos + hdr)
+            moov = try? fh.read(upToCount: Int(len - hdr))
+        }
+        pos += len
+    }
+    guard let moov else { return [] }
+    let bytes = [UInt8](moov)
+    func boxes(_ from: Int, _ to: Int) -> [(String, Int, Int)] {
+        var out: [(String, Int, Int)] = []
+        var i = from
+        while i + 8 <= to {
+            let len = Int(bytes[i..<i + 4].reduce(UInt32(0)) { $0 << 8 | UInt32($1) })
+            guard len >= 8, i + len <= to else { break }
+            out.append((String(bytes: bytes[i + 4..<i + 8], encoding: .ascii) ?? "", i + 8, i + len))
+            i += len
+        }
+        return out
+    }
+    var names: [String] = []
+    for (type, a, b) in boxes(0, bytes.count) where type == "trak" {
+        for (t2, c, d) in boxes(a, b) where t2 == "mdia" {
+            for (t3, e, f) in boxes(c, d) where t3 == "hdlr" && f - e >= 24 {
+                guard String(bytes: bytes[e + 8..<e + 12], encoding: .ascii) == "soun" else { continue }
+                var raw = Array(bytes[e + 24..<f])
+                // QuickTime пишет имя с байтом длины впереди, MP4 строкой с нулём в конце.
+                if let first = raw.first, Int(first) == raw.count - 1 { raw.removeFirst() }
+                let name = String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                names.append(name)
+            }
+        }
+    }
+    return names
+}
+
 func probe(_ url: URL) async throws {
     let asset = AVURLAsset(url: url)
     let duration = try await asset.load(.duration)
     let tracks = try await asset.loadTracks(withMediaType: .audio)
     let encoder = await metadataString(try await asset.load(.metadata), .commonIdentifierSoftware)
+    let handlers = soundHandlers(url)
     var out: [[String: Any]] = []
     for (i, track) in tracks.enumerated() {
         var channels = 1, rate = 0, codec = ""
@@ -61,7 +121,7 @@ func probe(_ url: URL) async throws {
             "sampleRate": rate,
             "codec": codec,
             "title": title ?? NSNull(),
-            "handler": NSNull(),
+            "handler": (handlers.count == tracks.count && !handlers[i].isEmpty) ? handlers[i] : NSNull(),
             "language": language ?? NSNull(),
         ])
     }

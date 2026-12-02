@@ -63,7 +63,7 @@ class AudioTrack {
   /// Тег title; OBS его не пишет.
   final String? title;
 
-  /// handler_name; на macOS null.
+  /// handler_name (на macOS из атома hdlr MP4/MOV, у других контейнеров null).
   final String? handler;
   final String? language;
 
@@ -106,9 +106,10 @@ class MediaInfo {
       (encoder?.contains('OBS') ?? false) ||
       tracks.any((t) => t.handler?.contains('OBS') ?? false);
 
-  /// Ключ схемы «Запомнить»: `3|2,2,2|OBS Audio Handler,…`.
+  /// Ключ схемы «Запомнить»: `obs|3|2,2,2|OBS Audio Handler,…`. Метка источника
+  /// впереди, чтобы схема записи OBS не легла на чужой файл с теми же дорожками.
   String get schemeKey =>
-      '${tracks.length}|${tracks.map((t) => t.channels).join(',')}|'
+      '${fromObs ? 'obs' : 'file'}|${tracks.length}|${tracks.map((t) => t.channels).join(',')}|'
       '${tracks.map((t) => t.handler ?? '').join(',')}';
 
   Map<String, Object?> toJson() => {
