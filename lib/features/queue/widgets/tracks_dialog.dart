@@ -54,20 +54,23 @@ const _maxWidth = 820.0; // design-exempt: ширина окна по макет
 /// подпись под полем вставала ровно под ним.
 const _checkSize = 14.0; // design-exempt: размер MacosCheckbox по умолчанию
 
-/// Квадратная ▶: значок кнопочной ступени и поле вокруг него.
-const _playSize = IconSize.button + Gap.control;
+/// ▶: значок кнопочной ступени и зона нажатия вокруг него.
+const _playSize = IconSize.button + Gap.inner;
 
 /// Отступ подписи и переключателя: галка, ▶ и промежутки за ними.
 const _fieldIndent = _checkSize + Gap.inner + _playSize + Gap.inner;
 
 /// Высота шкалы: строка меток и деления под ней.
-/// Радиус поля macos_ui: рамка поверх него ложится по тому же краю.
-const _fieldRadius = 7.0; // design-exempt: радиус MacosTextField
-
 /// Высота шкалы: строка меток и деления под ней.
-const _rulerHeight = Gap.section + Gap.item;
-const _tickMajor = Gap.inner;
-const _tickMinor = Gap.hint;
+const _rulerHeight = Gap.item + Gap.inner;
+const _tickHeight = Gap.hint;
+
+/// Волна: строка текста с запасом, не во всю высоту строки дорожки.
+const _waveHeight = Gap.section + Gap.inner;
+
+/// Карточка панели: как блок чтения в листе «Свой голос» и баннер
+/// инспектора.
+const _cardRadius = Gap.inner;
 
 /// Стрелки двигают плейхед на длину одного прослушивания.
 const _seekStepMs = previewMs;
@@ -309,7 +312,7 @@ class _TracksDialogState extends State<TracksDialog> {
         children: [
           Text(
             l10n.tracksDialogTitle(info.tracks.length),
-            style: Type.stateTitle,
+            style: Type.emptyTitle,
           ),
           const SizedBox(height: Gap.hint),
           Text(
@@ -317,8 +320,11 @@ class _TracksDialogState extends State<TracksDialog> {
               widget.path.split(RegExp(r'[\\/]')).last,
               humanDuration(info.durationMs),
             ),
-            style: Type.control.copyWith(color: Surface.secondaryText(context)),
+            style: Type.caption.copyWith(color: Surface.secondaryText(context)),
           ),
+          const SizedBox(height: Gap.item),
+          // Пояснение тем же стилем, что текст листа «Свой голос».
+          Text(l10n.tracksDialogBody, style: Type.control),
           const SizedBox(height: Gap.item),
           Flexible(
             child: SingleChildScrollView(child: _panel(context, setup, ready)),
@@ -339,7 +345,8 @@ class _TracksDialogState extends State<TracksDialog> {
               }),
             ),
           ),
-          const SizedBox(height: Gap.item),
+          // Перед подвалом шаг раздела, как в остальных листах.
+          const SizedBox(height: Gap.section),
           Row(
             children: [
               Expanded(
@@ -419,14 +426,19 @@ class _TracksDialogState extends State<TracksDialog> {
         ),
       ),
       for (var i = 0; i < setup.info.tracks.length; i++) ...[
-        Container(height: 1, color: Surface.hairline(context)),
+        Container(
+          height: 1,
+          margin: const EdgeInsets.symmetric(horizontal: Gap.control),
+          color: Surface.hairline(context),
+        ),
         _trackRow(context, setup, i, ready),
       ],
     ];
+    // Подложка без рамки, как у блоков в листах и в инспекторе.
     return DecoratedBox(
       decoration: BoxDecoration(
-        border: Border.all(color: Surface.hairline(context)),
-        borderRadius: BorderRadius.circular(Gap.inner),
+        color: Surface.hover(context),
+        borderRadius: BorderRadius.circular(_cardRadius),
       ),
       child: LayoutBuilder(
         builder: (context, box) {
@@ -438,7 +450,7 @@ class _TracksDialogState extends State<TracksDialog> {
               Positioned(
                 left: waveLeft + waveWidth * share.clamp(0, 1),
                 // Линия начинается у делений: метки над ней читаются.
-                top: Gap.control + _rulerHeight - _tickMajor,
+                top: Gap.control + _rulerHeight - _tickHeight,
                 bottom: 0,
                 child: IgnorePointer(
                   child: Container(
@@ -529,18 +541,13 @@ class _TracksDialogState extends State<TracksDialog> {
                       : null,
                 ),
                 const SizedBox(width: Gap.inner),
+                // То же поле, что в настройках; на подложке карточки оно
+                // читается и в тёмной теме.
                 Expanded(
-                  // В тёмной теме у поля macos_ui рамки почти не видно.
-                  child: Container(
-                    foregroundDecoration: BoxDecoration(
-                      border: Border.all(color: Surface.hairline(context)),
-                      borderRadius: BorderRadius.circular(_fieldRadius),
-                    ),
-                    child: AppTextField(
-                      controller: name,
-                      placeholder: l10n.trackDefaultName(number),
-                      onChanged: (_) => _touched.add(number),
-                    ),
+                  child: AppTextField(
+                    controller: name,
+                    placeholder: l10n.trackDefaultName(number),
+                    onChanged: (_) => _touched.add(number),
                   ),
                 ),
               ],
@@ -559,23 +566,14 @@ class _TracksDialogState extends State<TracksDialog> {
                       color: Surface.secondaryText(context),
                     ),
                   ),
+                  // Галка с подписью, как настройки в инспекторе; стоит
+                  // ровно под полем имени.
                   if (split) ...[
-                    const SizedBox(height: Gap.inner),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            l10n.trackSplitVoices,
-                            style: Type.control,
-                          ),
-                        ),
-                        MacosSwitch(
-                          size: ControlSize.small,
-                          value: choice.diarize,
-                          onChanged: (v) =>
-                              _edit(number, (t) => t.copyWith(diarize: v)),
-                        ),
-                      ],
+                    const SizedBox(height: Gap.hint),
+                    Check(
+                      l10n.trackSplitVoices,
+                      choice.diarize,
+                      (v) => _edit(number, (t) => t.copyWith(diarize: v)),
                     ),
                   ],
                 ],
@@ -587,6 +585,7 @@ class _TracksDialogState extends State<TracksDialog> {
       _seekable(
         setup.info.durationMs,
         _Wave(
+          height: _waveHeight,
           analysis: analysis,
           color: speakerColor(number - 1),
           dim: !choice.enabled,
@@ -649,9 +648,10 @@ class _PlayButton extends StatelessWidget {
     final l10n = AppLocalizations.of(context);
     return MacosTooltip(
       message: playing ? l10n.trackStopTooltip : l10n.trackPlayTooltip,
+      // Значок-кнопка без подложки, как в строках голосов инспектора;
+      // подсветка только под указателем.
       child: MacosIconButton(
         semanticLabel: playing ? l10n.trackStopTooltip : label,
-        backgroundColor: Surface.pressed(context),
         hoverColor: Surface.hover(context),
         borderRadius: BorderRadius.circular(Gap.hint),
         boxConstraints: const BoxConstraints.tightFor(
@@ -663,7 +663,13 @@ class _PlayButton extends StatelessWidget {
         icon: MacosIcon(
           playing ? CupertinoIcons.stop_fill : CupertinoIcons.play_fill,
           size: IconSize.button,
-          color: Surface.toolbarIcon(context, enabled: onPressed != null),
+          // Вторичным цветом, как значки строк инспектора: в списке из
+          // нескольких ▶ полный чёрный тянул на себя взгляд.
+          color: playing
+              ? MacosTheme.of(context).primaryColor
+              : onPressed == null
+              ? Surface.toolbarIcon(context, enabled: false)
+              : Surface.secondaryText(context),
         ),
       ),
     );
@@ -704,12 +710,17 @@ class _ModeSwitchState extends State<_ModeSwitch> {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
-    return MacosSegmentedControl(
-      controller: _tabs,
-      tabs: [
-        MacosTab(label: l10n.tracksModeSeparate),
-        MacosTab(label: l10n.tracksModeMix),
-      ],
+    // Подписи сегментов берут шрифт окружения: ставим тот же кегль, что
+    // у остальных элементов управления.
+    return DefaultTextStyle.merge(
+      style: Type.control,
+      child: MacosSegmentedControl(
+        controller: _tabs,
+        tabs: [
+          MacosTab(label: l10n.tracksModeSeparate),
+          MacosTab(label: l10n.tracksModeMix),
+        ],
+      ),
     );
   }
 }
@@ -718,11 +729,13 @@ class _ModeSwitchState extends State<_ModeSwitch> {
 /// готовится, на её месте полоса хода.
 class _Wave extends StatelessWidget {
   const _Wave({
+    required this.height,
     required this.analysis,
     required this.color,
     required this.dim,
     required this.progress,
   });
+  final double height;
   final TrackAnalysis? analysis;
   final Color color;
   final bool dim;
@@ -732,15 +745,21 @@ class _Wave extends StatelessWidget {
   final double? progress;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => Center(
+    child: SizedBox(height: height, child: _content(context)),
+  );
+
+  Widget _content(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final a = analysis;
     if (a == null && progress == null) {
       // Подготовка сорвалась: причина под панелью, здесь спокойная полоса.
-      return CustomPaint(
-        painter: _WavePainter(
-          envelope: const [],
-          color: Surface.secondaryText(context),
+      return SizedBox.expand(
+        child: CustomPaint(
+          painter: _WavePainter(
+            envelope: const [],
+            color: Surface.secondaryText(context),
+          ),
         ),
       );
     }
@@ -758,23 +777,26 @@ class _Wave extends StatelessWidget {
         ],
       );
     }
-    final tint = a.silent || dim ? Surface.secondaryText(context) : color;
-    return Stack(
-      children: [
-        Positioned.fill(
-          child: CustomPaint(
-            painter: _WavePainter(
-              envelope: a.silent ? const [] : a.envelope,
-              color: tint,
-            ),
-          ),
+    // Цвет голоса приглушён: волна подсказывает, где речь, и не спорит
+    // с текстом и кнопками окна.
+    final tint = a.silent || dim
+        ? Surface.secondaryText(context)
+        : color.withValues(alpha: 0.7);
+    final wave = SizedBox.expand(
+      child: CustomPaint(
+        painter: _WavePainter(
+          envelope: a.silent ? const [] : a.envelope,
+          color: tint,
         ),
-        if (a.silent)
-          Positioned(
-            top: Gap.hint,
-            right: Gap.hint,
-            child: TrackBadge(l10n.trackSilentTag),
-          ),
+      ),
+    );
+    if (!a.silent) return wave;
+    // Тишина: черта и отметка рядом, черта под отметку не заходит.
+    return Row(
+      children: [
+        Expanded(child: wave),
+        const SizedBox(width: Gap.inner),
+        TrackBadge(l10n.trackSilentTag),
       ],
     );
   }
@@ -786,31 +808,26 @@ class _WavePainter extends CustomPainter {
   final Color color;
 
   // Внутри CustomPainter числа рисунка свои: это штрихи волны, не вёрстка.
-  static const _radius = Radius.circular(Gap.hint + Gap.tight);
-  static const _stroke = 1.5; // design-exempt: толщина штриха волны
-  static const _pitch = 2.5; // design-exempt: шаг штрихов волны
-  static const _minHalf = 0.75; // design-exempt: тишина видна тонкой чертой
+  static const _stroke = 1.0; // design-exempt: волосяной штрих волны
+  static const _pitch = 2.0; // design-exempt: шаг штрихов волны
+  static const _minHalf = 0.5; // design-exempt: тишина видна тонкой чертой
 
   @override
   void paint(Canvas canvas, Size size) {
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(Offset.zero & size, _radius),
-      Paint()..color = color.withValues(alpha: 0.12),
-    );
     final mid = size.height / 2;
     final line = Paint()
       ..color = color
       ..strokeWidth = _stroke;
     if (envelope.isEmpty) {
       canvas.drawLine(
-        Offset(Gap.inner, mid),
-        Offset(size.width - Gap.inner, mid),
-        line..color = color.withValues(alpha: 0.5),
+        Offset(0, mid),
+        Offset(size.width, mid),
+        line..color = color.withValues(alpha: 0.4),
       );
       return;
     }
-    final room = size.height / 2 - Gap.hint;
-    for (var x = Gap.tight; x < size.width - Gap.tight; x += _pitch) {
+    final room = size.height / 2;
+    for (var x = 0.0; x < size.width; x += _pitch) {
       final i = (x / size.width * envelope.length).floor().clamp(
         0,
         envelope.length - 1,
@@ -851,9 +868,6 @@ class _RulerPainter extends CustomPainter {
   /// Не больше стольких меток на шкалу, иначе они слипаются.
   static const _maxLabels = 7;
 
-  /// Мелких делений между метками.
-  static const _minorPerStep = 5;
-
   @override
   void paint(Canvas canvas, Size size) {
     if (durationMs <= 0) return;
@@ -877,18 +891,22 @@ class _RulerPainter extends CustomPainter {
     final end = label(durationMs);
     final endLeft = size.width - end.width;
     end.paint(canvas, Offset(endLeft, 0));
-    drawTick(size.width, _tickMajor);
+    drawTick(size.width, _tickHeight);
 
-    for (var t = 0; t < durationMs; t += step ~/ _minorPerStep) {
-      final major = t % step == 0;
+    // Только деления у меток: шкала здесь для ориентира, не для монтажа.
+    // Метки идут от конца к началу: налезающая на следующую молчит,
+    // так ранняя «0:00» уступает «10:00», а не наоборот.
+    var nextLeft = endLeft;
+    final last = (durationMs - 1) ~/ step * step;
+    for (var t = last; t >= 0; t -= step) {
       final x = xAt(t);
-      drawTick(x, major ? _tickMajor : _tickMinor);
-      if (!major) continue;
+      drawTick(x, _tickHeight);
       final text = label(t);
       // Не левее начала с зазором: у нуля стоит плейхед, метка за ним.
       final left = math.max(Gap.hint, x - text.width / 2);
-      if (left + text.width > endLeft - Gap.inner) continue;
+      if (left + text.width > nextLeft - Gap.inner) continue;
       text.paint(canvas, Offset(left, 0));
+      nextLeft = left;
     }
   }
 

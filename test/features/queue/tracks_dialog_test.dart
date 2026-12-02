@@ -151,6 +151,11 @@ Future<_FakeQueue> _open(
   return bloc;
 }
 
+/// Галки дорожек «Включить дорожку N», без «Разделять голоса» и «Запомнить».
+final _trackBoxes = find.byWidgetPredicate(
+  (w) => w is MacosCheckbox && (w.semanticLabel ?? '').startsWith('Включить'),
+);
+
 Finder _button(String text) =>
     find.ancestor(of: find.text(text), matching: find.byType(PushButton));
 
@@ -162,12 +167,11 @@ void main() {
     await _open(tester, _setup());
 
     expect(find.text('В файле 3 звуковые дорожки'), findsOneWidget);
-    expect(find.byType(MacosCheckbox), findsNWidgets(3 + 1)); // + «Запомнить»
     final boxes = tester
-        .widgetList<MacosCheckbox>(find.byType(MacosCheckbox))
+        .widgetList<MacosCheckbox>(_trackBoxes)
         .map((c) => c.value)
         .toList();
-    expect(boxes.take(3), [true, true, false]);
+    expect(boxes, [true, true, false]);
     expect(find.text('тишина'), findsOneWidget);
     expect(find.text('Дорожка 3 · почти тишина'), findsOneWidget);
     expect(find.text('Запомнить для записей из OBS'), findsOneWidget);
@@ -183,7 +187,7 @@ void main() {
 
     // Тишина досчиталась: нетронутая третья дорожка снимается сама,
     // а тронутую первую очередь не перезаписывает.
-    await tester.tap(find.byType(MacosCheckbox).first);
+    await tester.tap(_trackBoxes.first);
     await tester.pump();
     bloc.push(
       _state(
@@ -205,11 +209,11 @@ void main() {
   testWidgets('число в кнопке следует за галками', (tester) async {
     await _open(tester, _setup());
 
-    await tester.tap(find.byType(MacosCheckbox).at(1));
+    await tester.tap(_trackBoxes.at(1));
     await tester.pump();
     expect(find.text('Расшифровать 1 дорожку'), findsOneWidget);
 
-    await tester.tap(find.byType(MacosCheckbox).first);
+    await tester.tap(_trackBoxes.first);
     await tester.pump();
     expect(_enabled(tester, 'Расшифровать 0 дорожек'), isFalse);
   });
@@ -228,7 +232,7 @@ void main() {
     final bloc = await _open(tester, _setup());
 
     await tester.enterText(find.byType(MacosTextField).at(1), ' Discord ');
-    await tester.tap(find.byType(MacosSwitch).at(1));
+    await tester.tap(find.text('Разделять голоса').at(1));
     await tester.tap(find.text('Запомнить для записей из OBS'));
     await tester.pump();
     await tester.tap(find.text('Расшифровать 2 дорожки'));
