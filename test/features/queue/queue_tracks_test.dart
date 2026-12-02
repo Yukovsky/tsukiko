@@ -514,6 +514,14 @@ echo "progress = 100%"
       await b.stream.firstWhere((s) => s.jobs.isNotEmpty);
       expect(b.state.jobs.single.tracks, isNull);
       expect(b.state.trackPrompt, isNull);
+      // Разговор из диктовки сразу ставится в работу: закрывать очередь
+      // посреди распознавания нельзя, её сохранение придёт после tearDown,
+      // когда подмены канала уже нет.
+      await b.stream.firstWhere(
+        (s) =>
+            s.jobs.single.state == JobState.done ||
+            s.jobs.single.state == JobState.failed,
+      );
       await b.close();
     });
 
