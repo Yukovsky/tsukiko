@@ -40,9 +40,14 @@ void main() {
     tracks: [for (var i = 1; i <= 3; i++) AudioTrack(number: i, channels: 2)],
   );
 
+  // Подмена канала на весь файл: очередь сохраняет настройки в фоне и после
+  // close(), и если снимать подмену в tearDown, это сохранение роняет
+  // следующий тест (MissingPluginException settingsChanged).
+  setUpAll(() => mic.setMockMethodCallHandler(channel, (call) async => null));
+  tearDownAll(() => mic.setMockMethodCallHandler(channel, null));
+
   setUp(() {
     binding.platformDispatcher.localesTestValue = const [Locale('ru')];
-    mic.setMockMethodCallHandler(channel, (call) async => null);
     NativeBridge.debugReset();
     tmp = Directory.systemTemp.createTempSync('tsukiko-queue-tracks-files');
     runs = File('${tmp.path}/runs.txt')..writeAsStringSync('');
@@ -73,7 +78,6 @@ echo "progress = 100%"
   });
 
   tearDown(() {
-    mic.setMockMethodCallHandler(channel, null);
     tmp.deleteSync(recursive: true);
   });
 
