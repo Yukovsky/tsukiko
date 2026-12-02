@@ -390,7 +390,7 @@ class Transcript {
   String speakerName(String id) =>
       speakers.where((s) => s.id == id).firstOrNull?.name ?? id;
 
-  /// Имя дорожки; неизвестная — «Дорожка N».
+  /// Имя дорожки; неизвестная: «Дорожка N».
   String trackName(int number) {
     final name = tracks.where((t) => t.number == number).firstOrNull?.name;
     return name == null || name.isEmpty ? 'Дорожка $number' : name;

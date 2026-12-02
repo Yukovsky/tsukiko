@@ -43,9 +43,10 @@ class TracksSection extends StatelessWidget {
       SectionTitle(AppLocalizations.of(context).tracksSectionTitle),
       for (final t in transcript.tracks)
         _TrackRow(
-          // Ключ по имени: переименование из другого места (очередь
-          // пересохранила) обновляет поле.
-          key: ValueKey('${t.number}:${t.name}'),
+          // Ключ только по номеру: сохранённое имя не пересоздаёт поле
+          // и не сбрасывает фокус. Новое имя извне подхватывает
+          // didUpdateWidget.
+          key: ValueKey(t.number),
           number: t.number,
           name: transcript.trackName(t.number),
           hidden: hidden.contains(t.number),
@@ -81,21 +82,19 @@ class _TrackRowState extends State<_TrackRow> {
 
   /// Последнее отправленное имя: Enter и уход фокуса не шлют его дважды.
   late String _sent = widget.name;
-  final _focus = FocusNode();
+  bool _editing = false;
 
   @override
-  void initState() {
-    super.initState();
-    // Уход фокуса сохраняет так же, как Enter.
-    _focus.addListener(() {
-      if (!_focus.hasFocus) _commit();
-    });
+  void didUpdateWidget(_TrackRow old) {
+    super.didUpdateWidget(old);
+    if (widget.name != old.name && !_editing) {
+      _controller.text = _sent = widget.name;
+    }
   }
 
   @override
   void dispose() {
     _controller.dispose();
-    _focus.dispose();
     super.dispose();
   }
 
@@ -123,10 +122,15 @@ class _TrackRowState extends State<_TrackRow> {
           ),
           const SizedBox(width: Gap.inner),
           Expanded(
-            child: MacosTextField(
-              controller: _controller,
-              focusNode: _focus,
-              onSubmitted: (_) => _commit(),
+            // Enter в однострочном поле снимает с него фокус, поэтому
+            // и Enter, и уход фокуса сохраняют одним путём.
+            child: Focus(
+              skipTraversal: true,
+              onFocusChange: (has) {
+                _editing = has;
+                if (!has) _commit();
+              },
+              child: AppTextField(controller: _controller),
             ),
           ),
           MacosTooltip(
@@ -134,6 +138,9 @@ class _TrackRowState extends State<_TrackRow> {
                 ? l10n.trackShowTooltip
                 : l10n.trackHideTooltip,
             child: MacosIconButton(
+              semanticLabel: widget.hidden
+                  ? l10n.trackShowLabel(widget.name)
+                  : l10n.trackHideLabel(widget.name),
               icon: MacosIcon(
                 widget.hidden ? CupertinoIcons.eye_slash : CupertinoIcons.eye,
                 size: IconSize.button,

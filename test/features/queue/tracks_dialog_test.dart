@@ -2,6 +2,9 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'dart:async';
+
+import 'package:flutter/material.dart' show ThemeMode;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -16,6 +19,25 @@ import 'package:tsukiko/features/queue/queue_state.dart';
 import 'package:tsukiko/features/queue/widgets/tracks_dialog.dart';
 import 'package:tsukiko/l10n/gen/app_localizations.dart';
 import 'package:tsukiko/platform/os.dart';
+
+/// Процесс прослушивания: помнит, погасили ли его.
+class _FakeProcess implements Process {
+  bool killed = false;
+  final _exit = Completer<int>();
+
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    killed = true;
+    if (!_exit.isCompleted) _exit.complete(0);
+    return true;
+  }
+
+  @override
+  Future<int> get exitCode => _exit.future;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
 
 /// Очередь без логики: помнит, что ей прислали, и отдаёт то состояние,
 /// которое задал тест.
@@ -99,8 +121,10 @@ Future<_FakeQueue> _open(
           style: const TextStyle(fontFamily: '.AppleSystemUIFont'),
           child: child!,
         ),
-        theme: MacosThemeData(brightness: brightness),
-        darkTheme: MacosThemeData(brightness: brightness),
+        // Как в lib/main.dart: тему строит сам MacosApp, с isMainWindow.
+        themeMode: brightness == Brightness.dark
+            ? ThemeMode.dark
+            : ThemeMode.light,
         locale: const Locale('ru'),
         localizationsDelegates: AppLocalizations.localizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
@@ -252,11 +276,82 @@ void main() {
     expect(bloc.sent, isEmpty);
   });
 
+  testWidgets('два быстрых ▶: звучит только последний', (tester) async {
+    final asked = <Completer<Process?>>[];
+    TracksDialog.preview = (_, _, _) {
+      final c = Completer<Process?>();
+      asked.add(c);
+      return c.future;
+    };
+    addTearDown(() => TracksDialog.preview = playTrackPreview);
+    await _open(tester, _setup());
+
+    final play = find.bySemanticsLabel(RegExp('Прослушать дорожку'));
+    await tester.tap(play.at(0));
+    await tester.pump();
+    await tester.tap(play.at(1));
+    await tester.pump();
+    final first = _FakeProcess(), second = _FakeProcess();
+    asked[0].complete(first);
+    asked[1].complete(second);
+    await tester.pump();
+    expect(first.killed, isTrue, reason: 'устаревший ответ гасится сразу');
+    expect(second.killed, isFalse);
+
+    // Закрытие окна гасит и то, что звучит.
+    await tester.tap(find.text('Отмена'));
+    await tester.pumpAndSettle();
+    expect(second.killed, isTrue);
+  });
+
+  testWidgets('Return подтверждает, стрелки двигают плейхед', (tester) async {
+    final bloc = await _open(tester, _setup());
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    expect(find.text('0:15 / 1:07:03'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump();
+    expect(find.text('0:00 / 1:07:03'), findsOneWidget);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(bloc.sent.single, isA<TracksChosen>());
+  });
+
+  testWidgets('сбой подготовки: понятная причина, без полосы хода', (
+    tester,
+  ) async {
+    final setup = TrackSetup(
+      info: _info,
+      wavDir: '/tmp/x',
+      analysis: const [null, null, null],
+      progress: 0.4,
+      error: 'StateError: ffmpeg exited 1\n  at line 2',
+      suggested: const TrackPlan(tracks: [TrackChoice(number: 1)]),
+    );
+    final bloc = await _open(tester, setup);
+    expect(
+      find.text('Не удалось подготовить дорожки: StateError: ffmpeg exited 1'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Готовлю'), findsNothing);
+    expect(find.byType(ProgressBar), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(bloc.sent, isEmpty, reason: 'Return при неактивной кнопке молчит');
+  });
+
   // Снимок окна для глаз: TSUKIKO_RENDER=<папка> flutter test …
   final out = Platform.environment['TSUKIKO_RENDER'];
   for (final b in Brightness.values) {
     testWidgets('снимок окна, ${b.name}', skip: out == null, (tester) async {
       await tester.runAsync(_loadFonts);
+      // Цвет акцента macos_ui спрашивает у AppKit; в тесте отвечаем синим.
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('appkit_ui_element_colors'),
+        (_) async => {'hueComponent': 0.58},
+      );
       final key = GlobalKey();
       await _open(tester, _setup(), brightness: b, boundary: key);
       final render =

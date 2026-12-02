@@ -16,6 +16,7 @@ import '../job.dart';
 import '../queue_bloc.dart';
 import '../queue_event.dart';
 import '../queue_state.dart';
+import 'chrome.dart' show EngineErrorBox;
 import 'speakers.dart' show speakerColor;
 
 /// Окно выбора дорожек многодорожечного файла (запись OBS: микрофон,
@@ -49,9 +50,36 @@ const _gone = Object();
 const _controlsWidth = 260.0; // design-exempt: колонка управления по макету
 const _maxWidth = 820.0; // design-exempt: ширина окна по макету
 
+/// Галка дорожки: размер MacosCheckbox по умолчанию, задан явно, чтобы
+/// подпись под полем вставала ровно под ним.
+const _checkSize = 14.0; // design-exempt: размер MacosCheckbox по умолчанию
+
+/// Квадратная ▶: значок кнопочной ступени и поле вокруг него.
+const _playSize = IconSize.button + Gap.control;
+
+/// Отступ подписи и переключателя: галка, ▶ и промежутки за ними.
+const _fieldIndent = _checkSize + Gap.inner + _playSize + Gap.inner;
+
+/// Высота шкалы: строка меток и деления под ней.
+/// Радиус поля macos_ui: рамка поверх него ложится по тому же краю.
+const _fieldRadius = 7.0; // design-exempt: радиус MacosTextField
+
+/// Высота шкалы: строка меток и деления под ней.
+const _rulerHeight = Gap.section + Gap.item;
+const _tickMajor = Gap.inner;
+const _tickMinor = Gap.hint;
+
+/// Стрелки двигают плейхед на длину одного прослушивания.
+const _seekStepMs = previewMs;
+
 class TracksDialog extends StatefulWidget {
   const TracksDialog({super.key, required this.path});
   final String path;
+
+  /// Прослушивание; тесты подменяют, чтобы не звать системный плеер.
+  @visibleForTesting
+  static Future<Process?> Function(TrackSetup, List<int>, int) preview =
+      playTrackPreview;
 
   @override
   State<TracksDialog> createState() => _TracksDialogState();
@@ -73,6 +101,10 @@ class _TracksDialogState extends State<TracksDialog> {
   /// Что звучит: номер дорожки или 0 для смеси.
   int? _playing;
   Timer? _tick;
+
+  /// Номер текущего запуска прослушивания. Ответ, пришедший после нового
+  /// нажатия или остановки, устарел: его процесс сразу гасится.
+  int _playRun = 0;
 
   @override
   void initState() {
@@ -148,6 +180,7 @@ class _TracksDialogState extends State<TracksDialog> {
   // ── прослушивание ─────────────────────────────────────────────────────────
 
   void _stop() {
+    _playRun++;
     _tick?.cancel();
     _tick = null;
     _proc?.kill();
@@ -159,20 +192,24 @@ class _TracksDialogState extends State<TracksDialog> {
     final again = _playing == key;
     setState(_stop);
     if (again || numbers.isEmpty) return;
+    // Кнопка сразу показывает ■: второе нажатие до ответа остановит, а не
+    // запустит второй процесс.
+    setState(() => _playing = key);
+    final run = _playRun;
     final from = _posMs;
     try {
-      final p = await playTrackPreview(setup, numbers, from);
-      if (p == null) return;
-      if (!mounted || _closed) {
+      final p = await TracksDialog.preview(setup, numbers, from);
+      if (p == null) {
+        if (mounted && run == _playRun) setState(_stop);
+        return;
+      }
+      if (!mounted || _closed || run != _playRun) {
         p.kill();
         return;
       }
       final clock = Stopwatch()..start();
       final end = math.min(from + previewMs, setup.info.durationMs);
-      setState(() {
-        _proc = p;
-        _playing = key;
-      });
+      setState(() => _proc = p);
       // Плейхед едет вслед за звуком и встаёт в конце куска.
       _tick = Timer.periodic(const Duration(milliseconds: 100), (_) {
         setState(
@@ -186,12 +223,16 @@ class _TracksDialogState extends State<TracksDialog> {
       );
     } catch (e, stack) {
       Log.warn('Tracks', 'Preview failed: $e', e, stack);
+      if (mounted && run == _playRun) setState(_stop);
     }
   }
 
-  void _seek(double share, int durationMs) => setState(() {
+  void _seek(double share, int durationMs) =>
+      _seekTo((share.clamp(0, 1) * durationMs).round(), durationMs);
+
+  void _seekTo(int ms, int durationMs) => setState(() {
     _stop();
-    _posMs = (share.clamp(0, 1) * durationMs).round();
+    _posMs = ms.clamp(0, durationMs);
   });
 
   // ── вид ───────────────────────────────────────────────────────────────────
@@ -207,8 +248,18 @@ class _TracksDialogState extends State<TracksDialog> {
     builder: (context, s) {
       final setup = _setupOf(s);
       if (setup == null) return const SizedBox.shrink();
+      final duration = setup.info.durationMs;
       return CallbackShortcuts(
-        bindings: {const SingleActivator(LogicalKeyboardKey.escape): _close},
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.escape): _close,
+          // Return, как у кнопки по умолчанию в окнах macOS.
+          const SingleActivator(LogicalKeyboardKey.enter): _confirm,
+          const SingleActivator(LogicalKeyboardKey.numpadEnter): _confirm,
+          const SingleActivator(LogicalKeyboardKey.arrowLeft): () =>
+              _seekTo(_posMs - _seekStepMs, duration),
+          const SingleActivator(LogicalKeyboardKey.arrowRight): () =>
+              _seekTo(_posMs + _seekStepMs, duration),
+        },
         child: Focus(
           autofocus: true,
           child: Center(
@@ -224,6 +275,25 @@ class _TracksDialogState extends State<TracksDialog> {
       );
     },
   );
+
+  /// «Расшифровать» доступна: дорожки готовы и хоть одна включена.
+  bool _canConfirm(TrackSetup s) =>
+      !s.analyzing && s.error == null && _plan.enabled.isNotEmpty;
+
+  void _confirm() {
+    final setup = _setupOf(context.read<QueueBloc>().state);
+    if (setup != null && _canConfirm(setup)) _close(_result);
+  }
+
+  /// Первая строка причины, без хвоста стека и путей на полэкрана.
+  static String _reason(String error) {
+    final line = error
+        .split('\n')
+        .map((l) => l.trim())
+        .firstWhere((l) => l.isNotEmpty, orElse: () => error.trim());
+    const max = 120;
+    return line.length <= max ? line : '${line.substring(0, max)}…';
+  }
 
   Widget _body(BuildContext context, TrackSetup setup) {
     final l10n = AppLocalizations.of(context);
@@ -255,10 +325,7 @@ class _TracksDialogState extends State<TracksDialog> {
           ),
           if (setup.error case final error?) ...[
             const SizedBox(height: Gap.inner),
-            Text(
-              error,
-              style: Type.caption.copyWith(color: MacosColors.systemRedColor),
-            ),
+            EngineErrorBox(text: l10n.tracksPrepareFailed(_reason(error))),
           ],
           const SizedBox(height: Gap.item),
           Center(
@@ -296,7 +363,7 @@ class _TracksDialogState extends State<TracksDialog> {
               const SizedBox(width: Gap.control),
               PushButton(
                 controlSize: ControlSize.large,
-                onPressed: ready && count > 0 ? () => _close(_result) : null,
+                onPressed: _canConfirm(setup) ? _confirm : null,
                 child: Text(
                   mix ? l10n.tracksConfirmMix : l10n.tracksConfirm(count),
                 ),
@@ -316,20 +383,32 @@ class _TracksDialogState extends State<TracksDialog> {
       _row(
         _PlayButton(
           playing: _playing == 0,
+          label: AppLocalizations.of(context).tracksPlayAllLabel,
           onPressed: ready
               ? () => _play(setup, 0, [for (final t in _plan.enabled) t.number])
               : null,
         ),
         _seekable(
           duration,
-          SizedBox(
-            height: Gap.section + Gap.item,
-            child: CustomPaint(
-              painter: _RulerPainter(
-                durationMs: duration,
-                style: DefaultTextStyle.of(context).style
-                    .merge(Type.timestamp)
-                    .copyWith(color: Surface.secondaryText(context)),
+          Semantics(
+            slider: true,
+            label: AppLocalizations.of(context).tracksPositionLabel,
+            value: humanDuration(_posMs),
+            increasedValue: humanDuration(
+              math.min(_posMs + _seekStepMs, duration),
+            ),
+            decreasedValue: humanDuration(math.max(_posMs - _seekStepMs, 0)),
+            onIncrease: () => _seekTo(_posMs + _seekStepMs, duration),
+            onDecrease: () => _seekTo(_posMs - _seekStepMs, duration),
+            child: SizedBox(
+              height: _rulerHeight,
+              child: CustomPaint(
+                painter: _RulerPainter(
+                  durationMs: duration,
+                  style: DefaultTextStyle.of(context).style
+                      .merge(Type.timestamp)
+                      .copyWith(color: Surface.secondaryText(context)),
+                ),
               ),
             ),
           ),
@@ -358,7 +437,8 @@ class _TracksDialogState extends State<TracksDialog> {
               Column(children: rows),
               Positioned(
                 left: waveLeft + waveWidth * share.clamp(0, 1),
-                top: Gap.control,
+                // Линия начинается у делений: метки над ней читаются.
+                top: Gap.control + _rulerHeight - _tickMajor,
                 bottom: 0,
                 child: IgnorePointer(
                   child: Container(
@@ -421,33 +501,55 @@ class _TracksDialogState extends State<TracksDialog> {
     final silent = analysis?.silent ?? false;
     final split = _plan.mode == TrackMode.separate && choice.enabled && !silent;
     final playing = _playing == number;
+    final name = _names[number] ??= TextEditingController();
     return _row(
       Expanded(
-        child: Row(
+        child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            Row(
+              children: [
+                MacosCheckbox(
+                  size: _checkSize,
+                  semanticLabel: l10n.trackEnableLabel(number),
+                  value: choice.enabled,
+                  onChanged: (v) =>
+                      _edit(number, (t) => t.copyWith(enabled: v)),
+                ),
+                const SizedBox(width: Gap.inner),
+                _PlayButton(
+                  playing: playing,
+                  label: l10n.trackPlayLabel(
+                    name.text.trim().isEmpty
+                        ? l10n.trackDefaultName(number)
+                        : name.text.trim(),
+                  ),
+                  onPressed: ready
+                      ? () => _play(setup, number, [number])
+                      : null,
+                ),
+                const SizedBox(width: Gap.inner),
+                Expanded(
+                  // В тёмной теме у поля macos_ui рамки почти не видно.
+                  child: Container(
+                    foregroundDecoration: BoxDecoration(
+                      border: Border.all(color: Surface.hairline(context)),
+                      borderRadius: BorderRadius.circular(_fieldRadius),
+                    ),
+                    child: AppTextField(
+                      controller: name,
+                      placeholder: l10n.trackDefaultName(number),
+                      onChanged: (_) => _touched.add(number),
+                    ),
+                  ),
+                ),
+              ],
+            ),
             Padding(
-              padding: const EdgeInsets.only(top: Gap.hint),
-              child: MacosCheckbox(
-                value: choice.enabled,
-                onChanged: (v) => _edit(number, (t) => t.copyWith(enabled: v)),
-              ),
-            ),
-            const SizedBox(width: Gap.inner),
-            _PlayButton(
-              playing: playing,
-              onPressed: ready ? () => _play(setup, number, [number]) : null,
-            ),
-            const SizedBox(width: Gap.inner),
-            Expanded(
+              padding: const EdgeInsets.only(left: _fieldIndent),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  AppTextField(
-                    controller: _names[number] ??= TextEditingController(),
-                    placeholder: l10n.trackDefaultName(number),
-                    onChanged: (_) => _touched.add(number),
-                  ),
                   const SizedBox(height: Gap.hint),
                   Text(
                     silent
@@ -531,8 +633,15 @@ class TrackBadge extends StatelessWidget {
 
 /// ▶ прослушать 15 секунд с плейхеда; пока звучит, ■ останавливает.
 class _PlayButton extends StatelessWidget {
-  const _PlayButton({required this.playing, required this.onPressed});
+  const _PlayButton({
+    required this.playing,
+    required this.label,
+    required this.onPressed,
+  });
   final bool playing;
+
+  /// Что прозвучит, для VoiceOver: подсказка «15 секунд» этого не говорит.
+  final String label;
   final VoidCallback? onPressed;
 
   @override
@@ -540,11 +649,18 @@ class _PlayButton extends StatelessWidget {
     final l10n = AppLocalizations.of(context);
     return MacosTooltip(
       message: playing ? l10n.trackStopTooltip : l10n.trackPlayTooltip,
-      child: PushButton(
-        controlSize: ControlSize.regular,
-        secondary: true,
+      child: MacosIconButton(
+        semanticLabel: playing ? l10n.trackStopTooltip : label,
+        backgroundColor: Surface.pressed(context),
+        hoverColor: Surface.hover(context),
+        borderRadius: BorderRadius.circular(Gap.hint),
+        boxConstraints: const BoxConstraints.tightFor(
+          width: _playSize,
+          height: _playSize,
+        ),
+        padding: EdgeInsets.zero,
         onPressed: onPressed,
-        child: MacosIcon(
+        icon: MacosIcon(
           playing ? CupertinoIcons.stop_fill : CupertinoIcons.play_fill,
           size: IconSize.button,
           color: Surface.toolbarIcon(context, enabled: onPressed != null),
@@ -611,26 +727,34 @@ class _Wave extends StatelessWidget {
   final Color color;
   final bool dim;
 
-  /// Ход подготовки 0..1; null, если подготовка сорвалась.
+  /// Ход подготовки 0..1; null, если подготовка сорвалась (тогда ни
+  /// полосы, ни «Готовлю дорожки…»).
   final double? progress;
 
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final a = analysis;
+    if (a == null && progress == null) {
+      // Подготовка сорвалась: причина под панелью, здесь спокойная полоса.
+      return CustomPaint(
+        painter: _WavePainter(
+          envelope: const [],
+          color: Surface.secondaryText(context),
+        ),
+      );
+    }
     if (a == null) {
       return Column(
         mainAxisAlignment: MainAxisAlignment.center,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            progress == null
-                ? l10n.tracksPreparing
-                : l10n.jobDetailTracksPreparing((progress! * 100).round()),
+            l10n.jobDetailTracksPreparing((progress! * 100).round()),
             style: Type.caption.copyWith(color: Surface.secondaryText(context)),
           ),
           const SizedBox(height: Gap.hint),
-          ProgressBar(value: ((progress ?? 0) * 100).clamp(0, 100)),
+          ProgressBar(value: (progress! * 100).clamp(0, 100)),
         ],
       );
     }
@@ -661,32 +785,37 @@ class _WavePainter extends CustomPainter {
   final List<double> envelope;
   final Color color;
 
+  // Внутри CustomPainter числа рисунка свои: это штрихи волны, не вёрстка.
+  static const _radius = Radius.circular(Gap.hint + Gap.tight);
+  static const _stroke = 1.5; // design-exempt: толщина штриха волны
+  static const _pitch = 2.5; // design-exempt: шаг штрихов волны
+  static const _minHalf = 0.75; // design-exempt: тишина видна тонкой чертой
+
   @override
   void paint(Canvas canvas, Size size) {
-    final r = RRect.fromRectAndRadius(
-      Offset.zero & size,
-      const Radius.circular(6),
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(Offset.zero & size, _radius),
+      Paint()..color = color.withValues(alpha: 0.12),
     );
-    canvas.drawRRect(r, Paint()..color = color.withValues(alpha: 0.12));
     final mid = size.height / 2;
     final line = Paint()
       ..color = color
-      ..strokeWidth = 1.5;
+      ..strokeWidth = _stroke;
     if (envelope.isEmpty) {
       canvas.drawLine(
-        Offset(6, mid),
-        Offset(size.width - 6, mid),
+        Offset(Gap.inner, mid),
+        Offset(size.width - Gap.inner, mid),
         line..color = color.withValues(alpha: 0.5),
       );
       return;
     }
-    final room = size.height / 2 - 4;
-    for (var x = 2.0; x < size.width - 2; x += 2.5) {
+    final room = size.height / 2 - Gap.hint;
+    for (var x = Gap.tight; x < size.width - Gap.tight; x += _pitch) {
       final i = (x / size.width * envelope.length).floor().clamp(
         0,
         envelope.length - 1,
       );
-      final h = math.max(0.75, envelope[i].clamp(0, 1) * room);
+      final h = math.max(_minHalf, envelope[i].clamp(0, 1) * room);
       canvas.drawLine(Offset(x, mid - h), Offset(x, mid + h), line);
     }
   }
@@ -696,7 +825,8 @@ class _WavePainter extends CustomPainter {
       old.envelope != envelope || old.color != color;
 }
 
-/// Шкала времени на всю длину файла: метки через «круглый» шаг.
+/// Шкала времени на всю длину файла: метки через «круглый» шаг и метка
+/// конца, как на макете.
 class _RulerPainter extends CustomPainter {
   const _RulerPainter({required this.durationMs, required this.style});
   final int durationMs;
@@ -718,11 +848,17 @@ class _RulerPainter extends CustomPainter {
     3600000,
   ];
 
+  /// Не больше стольких меток на шкалу, иначе они слипаются.
+  static const _maxLabels = 7;
+
+  /// Мелких делений между метками.
+  static const _minorPerStep = 5;
+
   @override
   void paint(Canvas canvas, Size size) {
     if (durationMs <= 0) return;
     final step = _steps.firstWhere(
-      (s) => durationMs / s <= 7,
+      (s) => durationMs / s <= _maxLabels,
       orElse: () => _steps.last,
     );
     final tick = Paint()
@@ -730,22 +866,29 @@ class _RulerPainter extends CustomPainter {
       ..strokeWidth = 1;
     final bottom = size.height;
     double xAt(int ms) => ms / durationMs * size.width;
-    for (var t = 0; t <= durationMs; t += step ~/ 5) {
+    void drawTick(double x, double h) =>
+        canvas.drawLine(Offset(x, bottom - h), Offset(x, bottom), tick);
+    TextPainter label(int ms) => TextPainter(
+      text: TextSpan(text: humanDuration(ms), style: style),
+      textDirection: TextDirection.ltr,
+    )..layout();
+
+    // Метка конца прижата вправо; обычные, что на неё налезли бы, молчат.
+    final end = label(durationMs);
+    final endLeft = size.width - end.width;
+    end.paint(canvas, Offset(endLeft, 0));
+    drawTick(size.width, _tickMajor);
+
+    for (var t = 0; t < durationMs; t += step ~/ _minorPerStep) {
       final major = t % step == 0;
       final x = xAt(t);
-      canvas.drawLine(
-        Offset(x, bottom - (major ? 8 : 4)),
-        Offset(x, bottom),
-        tick,
-      );
+      drawTick(x, major ? _tickMajor : _tickMinor);
       if (!major) continue;
-      final label = TextPainter(
-        text: TextSpan(text: humanDuration(t), style: style),
-        textDirection: TextDirection.ltr,
-      )..layout();
-      // Крайние метки не вылезают за шкалу.
-      final left = (x - label.width / 2).clamp(0.0, size.width - label.width);
-      label.paint(canvas, Offset(left, 0));
+      final text = label(t);
+      // Не левее начала с зазором: у нуля стоит плейхед, метка за ним.
+      final left = math.max(Gap.hint, x - text.width / 2);
+      if (left + text.width > endLeft - Gap.inner) continue;
+      text.paint(canvas, Offset(left, 0));
     }
   }
 

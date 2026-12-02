@@ -2,6 +2,7 @@ import 'package:equatable/equatable.dart';
 
 import '../../core/models.dart';
 import '../../core/tracks.dart';
+import '../../platform/os.dart';
 import '../../core/transcript.dart';
 import '../../core/whisper.dart';
 import '../../core/vocabulary.dart';
@@ -25,14 +26,19 @@ sealed class QueueEvent extends Equatable {
 /// Добавить файлы. Папки разворачиваются, готовые расшифровки открываются,
 /// чужие расширения отбрасываются с объяснением.
 class FilesAdded extends QueueEvent {
-  const FilesAdded(this.paths, {this.askTracks = true});
+  const FilesAdded(this.paths, {this.askTracks = true, this.plan, this.info});
   final Iterable<String> paths;
 
   /// Показывать ли окно выбора дорожек. API передаёт false.
   final bool askTracks;
 
+  /// Готовый план дорожек вместе с их описанием [info] (API): запись
+  /// появляется сразу с планом, без окна и без второй пробы файла.
+  final TrackPlan? plan;
+  final MediaInfo? info;
+
   @override
-  List<Object?> get props => [paths, askTracks];
+  List<Object?> get props => [paths, askTracks, plan, info?.schemeKey];
 }
 
 /// Человек выбрал дорожки в окне.

@@ -3,8 +3,13 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 /// WAV 16 кГц, моно, PCM 16 бит: [seconds] секунд синуса [hz] с амплитудой
-/// [amp] (0 — тишина).
-void writeWav(String path, {double seconds = 2, double hz = 440, double amp = 0.5}) {
+/// [amp] (0: тишина).
+void writeWav(
+  String path, {
+  double seconds = 2,
+  double hz = 440,
+  double amp = 0.5,
+}) {
   final n = (16000 * seconds).round();
   final b = ByteData(44 + n * 2);
   void tag(int at, String s) {
@@ -40,5 +45,8 @@ void writeWav(String path, {double seconds = 2, double hz = 440, double amp = 0.
 List<int> readSamples(String path) {
   final bytes = File(path).readAsBytesSync();
   final bd = ByteData.sublistView(bytes);
-  return [for (var i = 44; i + 1 < bytes.length; i += 2) bd.getInt16(i, Endian.little)];
+  return [
+    for (var i = 44; i + 1 < bytes.length; i += 2)
+      bd.getInt16(i, Endian.little),
+  ];
 }

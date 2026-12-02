@@ -984,5 +984,19 @@
   "@tracksBadge": {"placeholders": {"count": {"type": "int"}}},
   "tracksSectionTitle": "Tracks",
   "trackHideTooltip": "Hide lines",
-  "trackShowTooltip": "Show lines"
+  "trackShowTooltip": "Show lines",
+  "trackEnableLabel": "Include track {n}",
+  "@trackEnableLabel": {"placeholders": {"n": {"type": "int"}}},
+  "trackPlayLabel": "Listen to track {name}",
+  "@trackPlayLabel": {"placeholders": {"name": {"type": "String"}}},
+  "tracksPlayAllLabel": "Listen to the selected tracks",
+  "tracksPositionLabel": "Listening position",
+  "trackHideLabel": "Hide lines of track {name}",
+  "@trackHideLabel": {"placeholders": {"name": {"type": "String"}}},
+  "trackShowLabel": "Show lines of track {name}",
+  "@trackShowLabel": {"placeholders": {"name": {"type": "String"}}},
+  "tracksPrepareFailed": "Couldn't prepare the tracks: {reason}",
+  "@tracksPrepareFailed": {"placeholders": {"reason": {"type": "String"}}},
+  "tracksAllHidden": "All tracks are hidden",
+  "tracksAllHiddenHint": "Bring the lines back with the eye in the Tracks section on the right."
 }

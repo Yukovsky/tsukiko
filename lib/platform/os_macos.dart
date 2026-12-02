@@ -235,6 +235,7 @@ class MacOs implements Os {
     List<int> numbers,
     String dir, {
     void Function(double share)? onProgress,
+    void Function(Process process)? onProcess,
   }) async {
     final helper = _mediaHelper;
     if (helper == null) throw StateError('tsukiko-media не найден');
@@ -244,6 +245,7 @@ class MacOs implements Os {
       dir,
       numbers.join(','),
     ]);
+    onProcess?.call(proc);
     unawaited(proc.stdout.drain<void>());
     final log = StringBuffer();
     await for (final line

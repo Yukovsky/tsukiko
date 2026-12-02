@@ -14,6 +14,25 @@ import 'transcript.dart';
 
 /// Дорожка тихая, если громче этого уровня (dBFS) меньше [silenceShare]
 /// секунд.
+/// Расширения контейнеров, где бывает несколько звуковых дорожек. Только
+/// у них стоит спрашивать дорожки: обычный звук не пробуется.
+const containerExt = {
+  '.mp4',
+  '.mov',
+  '.m4v',
+  '.m4a',
+  '.m4b',
+  '.mkv',
+  '.webm',
+  '.mka',
+  '.avi',
+  '.ts',
+  '.mts',
+  '.m2ts',
+  '.wmv',
+  '.3gp',
+};
+
 const silenceDb = -50.0;
 const silenceShare = 0.01;
 const envelopeBuckets = 600;

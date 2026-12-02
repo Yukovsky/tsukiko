@@ -1646,7 +1646,19 @@ class _HomeViewState extends State<_HomeView> with WidgetsBindingObserver {
       );
     } else {
       final segments = _visibleSegments(job);
-      if (segments.isEmpty) {
+      if (segments.isEmpty &&
+          _query.trim().isEmpty &&
+          _hiddenOf(job).isNotEmpty) {
+        // Пусто не от поиска: все дорожки спрятаны глазом.
+        content = Center(
+          child: MascotPlaceholder(
+            mood: Mood.unsure,
+            height: 96,
+            title: l10n.tracksAllHidden,
+            subtitle: l10n.tracksAllHiddenHint,
+          ),
+        );
+      } else if (segments.isEmpty) {
         content = Center(
           child: MascotPlaceholder(
             mood: Mood.unsure,

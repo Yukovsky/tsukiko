@@ -322,12 +322,14 @@ abstract class Os {
 
   /// Выложить дорожки [numbers] в `[dir]/track<N>.wav` (16 кГц, моно, PCM
   /// 16 бит, простой заголовок WAVE_FORMAT_PCM) за один проход по файлу.
-  /// [onProgress] получает долю 0..1. Не вышло: StateError.
+  /// [onProgress] получает долю 0..1, [onProcess] процесс, который можно
+  /// убить, чтобы отменить работу. Не вышло: StateError.
   Future<void> exportTracks(
     String src,
     List<int> numbers,
     String dir, {
     void Function(double share)? onProgress,
+    void Function(Process process)? onProcess,
   });
 
   /// Проиграть WAV отдельным процессом. Остановить: kill() у результата.

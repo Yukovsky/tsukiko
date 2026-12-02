@@ -20,11 +20,20 @@ void main() {
       expect(info.encoder, 'OBS Studio (32.0.4)');
       expect(info.fromObs, isTrue);
       expect(info.tracks.map((t) => t.number), [1, 2, 3]);
-      expect(info.tracks.every((t) => t.channels == 2 && t.sampleRate == 48000), isTrue);
+      expect(
+        info.tracks.every((t) => t.channels == 2 && t.sampleRate == 48000),
+        isTrue,
+      );
       expect(info.tracks.every((t) => t.codec == 'aac'), isTrue);
-      expect(info.tracks.every((t) => t.handler == 'OBS Audio Handler'), isTrue);
-      expect(info.tracks.every((t) => t.title == null), isTrue,
-          reason: 'name=TrackN именем не считается');
+      expect(
+        info.tracks.every((t) => t.handler == 'OBS Audio Handler'),
+        isTrue,
+      );
+      expect(
+        info.tracks.every((t) => t.title == null),
+        isTrue,
+        reason: 'name=TrackN именем не считается',
+      );
       expect(info.tracks.first.language, 'und');
     });
 
@@ -48,7 +57,8 @@ void main() {
   });
 
   group('macOS: tsukiko-media', () {
-    final run = Platform.isMacOS && Process.runSync('which', ['swiftc']).exitCode == 0;
+    final run =
+        Platform.isMacOS && Process.runSync('which', ['swiftc']).exitCode == 0;
     late Directory tmp;
     late String helper;
 
@@ -69,7 +79,10 @@ void main() {
     });
 
     test('probe и export на файле с тремя дорожками', () async {
-      final r = Process.runSync(helper, ['probe', 'test/fixtures/three_tracks.mp4']);
+      final r = Process.runSync(helper, [
+        'probe',
+        'test/fixtures/three_tracks.mp4',
+      ]);
       expect(r.exitCode, 0, reason: '${r.stderr}');
       final info = MediaInfo.fromJson(
         (_decode('${r.stdout}')).cast<String, Object?>(),
@@ -102,10 +115,12 @@ void main() {
     test('MacOs находит помощника через TSUKIKO_MEDIA-подобный путь', () async {
       // Переменную окружения из теста не выставить; проверяем отказ без
       // помощника: probeAudio отдаёт null, а не падает.
-      expect(await MacOs().probeAudio('/нет/такого.mp4'), anyOf(isNull, isA<MediaInfo>()));
+      expect(
+        await MacOs().probeAudio('/нет/такого.mp4'),
+        anyOf(isNull, isA<MediaInfo>()),
+      );
     });
   });
 }
 
-Map<dynamic, dynamic> _decode(String s) =>
-    (jsonDecode(s) as Map);
+Map<dynamic, dynamic> _decode(String s) => (jsonDecode(s) as Map);

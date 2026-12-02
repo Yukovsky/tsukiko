@@ -6,7 +6,18 @@ import 'package:tsukiko/platform/os.dart';
 /// Подмена звуковых дорожек для тестов очереди. Пока null, зовётся
 /// настоящая граница (на macOS без помощника это null, как раньше).
 Future<MediaInfo?> Function(String src)? fakeProbe;
-Future<void> Function(String src, List<int> numbers, String dir)? fakeExport;
+
+/// Список процессов вместо настоящего: CLI ждёт, пока чужой движок
+/// освободит модель, и на машине с запущенным приложением тест завис бы.
+List<ProcListing>? fakeProcesses;
+
+Future<void> Function(
+  String src,
+  List<int> numbers,
+  String dir,
+  void Function(Process process)? onProcess,
+)?
+fakeExport;
 
 /// Подменить папки приложения временными на время теста.
 ///
@@ -22,6 +33,7 @@ void useTempSupportDir([String prefix = 'tsukiko-test']) {
   tearDown(() {
     fakeProbe = null;
     fakeExport = null;
+    fakeProcesses = null;
   });
 
   late Directory root;
@@ -49,7 +61,9 @@ void useTempSupportDir([String prefix = 'tsukiko-test']) {
 /// тест, запущенный Flutter параллельно, не должен принять его за сироту
 /// установленного приложения и погасить посреди проверки.
 Future<T> withTempSupportDir<T>(
-    String prefix, Future<T> Function() body) async {
+  String prefix,
+  Future<T> Function() body,
+) async {
   final real = os;
   final root = Directory.systemTemp.createTempSync(prefix);
   os = _TempOs(real, root.path);
@@ -90,9 +104,9 @@ class _TempOs implements Os {
 
   @override
   List<String> get sharedModelDirs => [
-        join(_root, '.cache/whisper'),
-        join(_root, '.cache/nemo-speech'),
-      ];
+    join(_root, '.cache/whisper'),
+    join(_root, '.cache/nemo-speech'),
+  ];
 
   @override
   String join(String a, [String? b, String? c]) => _real.join(a, b, c);
@@ -176,13 +190,20 @@ class _TempOs implements Os {
     List<int> numbers,
     String dir, {
     void Function(double share)? onProgress,
+    void Function(Process process)? onProcess,
   }) async {
     if (fakeExport != null) {
-      await fakeExport!(src, numbers, dir);
+      await fakeExport!(src, numbers, dir, onProcess);
       onProgress?.call(1);
       return;
     }
-    return _real.exportTracks(src, numbers, dir, onProgress: onProgress);
+    return _real.exportTracks(
+      src,
+      numbers,
+      dir,
+      onProgress: onProgress,
+      onProcess: onProcess,
+    );
   }
 
   @override
@@ -192,11 +213,11 @@ class _TempOs implements Os {
   bool isAlive(int pid) => _real.isAlive(pid);
 
   @override
-  void signal(int pid, {bool force = false}) =>
-      _real.signal(pid, force: force);
+  void signal(int pid, {bool force = false}) => _real.signal(pid, force: force);
 
   @override
-  Future<List<ProcListing>> listProcesses() => _real.listProcesses();
+  Future<List<ProcListing>> listProcesses() async =>
+      fakeProcesses ?? await _real.listProcesses();
 
   @override
   Future<int> footprintMb(int pid) => _real.footprintMb(pid);

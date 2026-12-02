@@ -262,7 +262,7 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
             state: JobState.paused,
             tracks: TrackSetup(
               info: info,
-              wavDir: _newTrackDir(),
+              wavDir: _trackDirPath(),
               analysis: const [],
               suggested: plan,
               plan: plan,
@@ -520,11 +520,13 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
   }
 
   Future<void> _onFilesAdded(FilesAdded e, Emitter<QueueState> emit) async {
-    var next = state;
     var added = 0, duplicates = 0, skipped = 0;
     Job? last;
-    final prepare = <(String, MediaInfo)>[];
+    final prepare = <TrackSetup>[];
 
+    // Каждый шаг после await строит состояние от актуального [state], а не
+    // от снимка в начале: пока файл пробовался, пришли чужие события
+    // (ход подготовки, готовая запись, новые фрагменты), и снимок затёр бы их.
     Future<void> take(Iterable<String> paths) async {
       for (final raw in paths) {
         final p = normalizePath(raw);
@@ -565,7 +567,7 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
         // Готовую расшифровку тоже принимаем перетаскиванием.
         if (transcriptExt.contains(_ext(p))) {
           try {
-            next = await _openTranscript(next, p);
+            emit(await _openTranscript(p));
           } catch (err) {
             Log.warn('Queue', 'Could not open transcript "$p": $err');
             skipped++;
@@ -576,24 +578,39 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
           skipped++;
           continue;
         }
-        if (next.jobs.any((j) => j.path == p)) {
+        if (state.jobs.any((j) => j.path == p)) {
           duplicates++;
           continue;
         }
         try {
           final file = File(p);
           // Файл с несколькими дорожками ждёт выбора человека; API
-          // идёт без окна (askTracks: false) и как раньше.
-          final info = e.askTracks && _containerExt.contains(_ext(p))
-              ? await os.probeAudio(p)
-              : null;
+          // идёт без окна (askTracks: false) и как раньше, а с готовым
+          // планом запись сразу становится запускаемой.
+          final info =
+              e.info ??
+              (e.askTracks && containerExt.contains(_ext(p))
+                  ? await _probe(p)
+                  : null);
+          // Проба длилась: за это время тот же путь мог прийти ещё раз.
+          if (state.jobs.any((j) => j.path == p)) {
+            duplicates++;
+            continue;
+          }
           final multi = info != null && info.tracks.length > 1;
-          last = Job(file, tracks: multi ? _newTrackSetup(info) : null);
-          if (multi) prepare.add((p, info));
+          final setup = !multi
+              ? null
+              : e.plan != null
+              ? _planned(info, e.plan!)
+              : _newTrackSetup(info);
+          last = Job(file, tracks: setup);
+          if (setup != null && setup.pending) prepare.add(setup);
           Log.info('Queue', 'Job queued: $p');
-          next = next.copyWith(
-            jobs: [...next.jobs, last!],
-            recent: _remember(next.recent, p),
+          emit(
+            state.copyWith(
+              jobs: [...state.jobs, last!],
+              recent: _remember(state.recent, p),
+            ),
           );
           added++;
         } catch (err) {
@@ -618,38 +635,87 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
               : l10n.statusFilesAlreadyQueued)
         : skipped > 0
         ? l10n.statusUnsupportedFiles
-        : next.status;
-    next = next.copyWith(status: status);
+        : state.status;
+    var next = state.copyWith(status: status);
     // Добавленная запись — новая точка работы. Переводим на неё
     // инспектор и центральную часть, даже если до этого была открыта
     // другая расшифровка.
-    if (last != null) next = _select(next, last!);
+    if (last != null) next = _select(next, _find(last!) ?? last!);
     emit(next);
     _persist();
-    for (final (path, info) in prepare) {
-      unawaited(_prepareTracks(path, info));
+    for (final setup in prepare) {
+      unawaited(_prepareTracks(setup));
     }
   }
 
-  static const _containerExt = {
-    '.mp4', '.mov', '.m4v', '.mkv', '.webm', '.mka', '.avi', '.ts', '.mts',
-    '.m2ts', '.wmv', '.3gp',
-  };
+  /// Что узнано о дорожках файла. Один файл за сессию пробуется один раз.
+  final _probed = <String, MediaInfo?>{};
+
+  Future<MediaInfo?> _probe(String path) async {
+    final key = _probeKey(path);
+    if (_probed.containsKey(key)) return _probed[key];
+    return _probed[key] = await os.probeAudio(path);
+  }
+
+  static String _probeKey(String path) {
+    try {
+      final f = File(path);
+      return '$path|${f.lengthSync()}|${f.lastModifiedSync().millisecondsSinceEpoch}';
+    } catch (_) {
+      return path;
+    }
+  }
+
+  /// План с готовыми именами: пустые заменяются на «Дорожка N».
+  static TrackPlan _named(TrackPlan plan) => plan.copyWith(
+    tracks: [
+      for (final c in plan.tracks)
+        c.name.trim().isEmpty
+            ? c.copyWith(name: currentL10n().trackDefaultName(c.number))
+            : c.copyWith(name: c.name.trim()),
+    ],
+  );
+
+  /// Запись с уже выбранными дорожками: окна и подготовки нет.
+  TrackSetup _planned(MediaInfo info, TrackPlan plan) {
+    final named = _named(plan);
+    return TrackSetup(
+      info: info,
+      wavDir: _newTrackDir(),
+      analysis: const [],
+      suggested: named,
+      plan: named,
+    );
+  }
+
+  /// Имя папки под WAV дорожек одного файла: с pid, чтобы чужой процесс
+  /// не принял её за забытую.
+  static String _trackDirPath() => os.join(
+    Directory.systemTemp.path,
+    'tsukiko-tracks-$pid-${DateTime.now().microsecondsSinceEpoch}',
+  );
 
   /// Папка под WAV дорожек одного файла.
-  static String _newTrackDir() =>
-      Directory.systemTemp.createTempSync('tsukiko-tracks-').path;
+  static String _newTrackDir() {
+    final dir = _trackDirPath();
+    Directory(dir).createSync(recursive: true);
+    return dir;
+  }
 
-  /// Забытые папки с дорожками (приложение закрыли посреди работы).
-  /// Свежие не трогаем: ими может пользоваться соседний процесс.
+  /// Забытые папки с дорожками (приложение закрыли посреди работы):
+  /// те, чей процесс уже не жив. Старый вид имени (без pid) убираем
+  /// по возрасту.
   static void _cleanTrackDirs() {
     try {
       final old = DateTime.now().subtract(const Duration(hours: 2));
       for (final d in Directory.systemTemp.listSync().whereType<Directory>()) {
-        if (os.basename(d.path).startsWith('tsukiko-tracks-') &&
-            d.statSync().modified.isBefore(old)) {
-          d.deleteSync(recursive: true);
-        }
+        final name = os.basename(d.path);
+        if (!name.startsWith('tsukiko-tracks-')) continue;
+        final owner = RegExp(r'^tsukiko-tracks-(\d+)-').firstMatch(name);
+        final forgotten = owner != null
+            ? int.parse(owner[1]!) != pid && !os.isAlive(int.parse(owner[1]!))
+            : d.statSync().modified.isBefore(old);
+        if (forgotten) d.deleteSync(recursive: true);
       }
     } catch (_) {}
   }
@@ -670,31 +736,51 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
     );
   }
 
+  /// Идущие выгрузки дорожек по папке записи: их убивают вместе с записью.
+  final _exporting = <String, Process>{};
+
+  /// Папка записи уходит: идущая выгрузка гасится, WAV удаляются.
   void _dropTrackDir(Job job) {
     final dir = job.tracks?.wavDir;
     if (dir == null) return;
+    _exporting.remove(dir)?.kill();
     try {
       Directory(dir).deleteSync(recursive: true);
     } catch (_) {}
   }
 
+  /// Записать, что подготовка записи [setup] жива ли ещё: запись могли
+  /// убрать, а тот же файл добавить заново (папка у новой другая).
+  Job? _owner(TrackSetup setup, String path) {
+    final job = _find(Job(File(path)));
+    return job?.tracks?.wavDir == setup.wavDir ? job : null;
+  }
+
   /// Выложить все дорожки во временную папку и посчитать тишину и
   /// огибающую; ход и итог приходят событиями [TracksPrepared].
-  Future<void> _prepareTracks(String path, MediaInfo info) async {
+  Future<void> _prepareTracks(TrackSetup first) async {
+    final path = _jobPathOf(first);
+    if (path == null) return;
+    final info = first.info;
     void send(TrackSetup Function(TrackSetup) change) {
       if (isClosed) return;
-      final setup = _find(Job(File(path)))?.tracks;
+      final setup = _owner(first, path)?.tracks;
       if (setup != null) add(TracksPrepared(path, change(setup)));
     }
 
     try {
-      final setup = _find(Job(File(path)))?.tracks;
-      if (setup == null) return;
       var shown = -1;
       await os.exportTracks(
         path,
         [for (final t in info.tracks) t.number],
-        setup.wavDir,
+        first.wavDir,
+        onProcess: (proc) {
+          if (_owner(first, path) == null) {
+            proc.kill();
+          } else {
+            _exporting[first.wavDir] = proc;
+          }
+        },
         onProgress: (share) {
           final pct = (share * 90).round();
           if (pct == shown) return;
@@ -702,8 +788,10 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
           send((s) => s.copyWith(progress: pct / 100));
         },
       );
+      _exporting.remove(first.wavDir);
+      if (_owner(first, path) == null) return;
       final analysis = await Future.wait([
-        for (final t in info.tracks) analyzeWav(setup.wavFor(t.number)),
+        for (final t in info.tracks) analyzeWav(first.wavFor(t.number)),
       ]);
       send((s) {
         final remembered = s.suggested.remember;
@@ -715,13 +803,20 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
         );
       });
     } catch (err) {
+      _exporting.remove(first.wavDir);
       Log.warn('Queue', 'Tracks of "$path" not prepared: $err');
       send((s) => s.copyWith(error: '$err'));
     }
   }
 
+  /// Путь записи по её настройкам дорожек: запись ищется по папке.
+  String? _jobPathOf(TrackSetup setup) => state.jobs
+      .where((j) => j.tracks?.wavDir == setup.wavDir)
+      .firstOrNull
+      ?.path;
+
   void _onTracksPrepared(TracksPrepared e, Emitter<QueueState> emit) {
-    final job = _find(Job(File(e.path)));
+    final job = _owner(e.setup, e.path);
     if (job == null || job.tracks == null) return;
     if (e.setup.error != null) {
       _dropTrackDir(job);
@@ -751,29 +846,12 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
     Emitter<QueueState> emit,
   ) async {
     var job = _find(Job(File(normalizePath(e.path))));
-    if (job == null) return;
-    var setup = job.tracks;
-    if (setup == null) {
-      // API: окна не было, дорожки узнаём здесь.
-      final info = await os.probeAudio(job.path);
-      if (info == null || info.tracks.length < 2) return;
-      job = _find(job) ?? job;
-      setup = TrackSetup(
-        info: info,
-        wavDir: _newTrackDir(),
-        analysis: const [],
-        suggested: e.plan,
-      );
-    }
+    final setup = job?.tracks;
+    // Выбирать дорожки можно только у записи, для которой они известны:
+    // API присылает план вместе с добавлением файла (см. [FilesAdded]).
+    if (job == null || setup == null) return;
     final l10n = currentL10n();
-    final plan = e.plan.copyWith(
-      tracks: [
-        for (final c in e.plan.tracks)
-          c.name.trim().isEmpty
-              ? c.copyWith(name: l10n.trackDefaultName(c.number))
-              : c.copyWith(name: c.name.trim()),
-      ],
-    );
+    final plan = _named(e.plan);
     final schemes = {
       ...((Settings.load()['trackSchemes'] as Map?)?.cast<String, Object?>() ??
           const <String, Object?>{}),
@@ -789,7 +867,7 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
       _replace(
         state,
         job,
-        job.copyWith(tracks: setup.copyWith(plan: plan)),
+        job.copyWith(tracks: (job.tracks ?? setup).copyWith(plan: plan)),
       ).copyWith(status: l10n.statusFileAdded),
     );
   }
@@ -846,12 +924,17 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
     String wav,
     Emitter<QueueState> emit,
   ) async {
-    // Пустая запись — это не «плохой файл», а ничего: заголовок
+    // Пустая запись: это не «плохой файл», а ничего: заголовок
     // и нулевой кусок данных. Движок на таком говорит «failed to read
     // the frames of the audio data» и валит следом полтора экрана про
     // тензоры и Metal, по которым не понять ни что случилось, ни что
     // делать. Случилось же ровно одно, и сказать это надо словами.
     if (wavHasAudio(wav)) return false;
+    _failSilent(it, emit);
+    return true;
+  }
+
+  void _failSilent(Job it, Emitter<QueueState> emit) {
     emit(
       _replace(
         state,
@@ -863,7 +946,6 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
         ),
       ).copyWith(status: currentL10n().statusRecognitionFailed(it.name)),
     );
-    return true;
   }
 
   /// Дорожки, чьих WAV нет (после перезапуска, «распознать заново»,
@@ -885,6 +967,7 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
       it.path,
       missing,
       setup.wavDir,
+      onProcess: (proc) => _exporting[setup.wavDir] = proc,
       onProgress: (share) {
         final pct = (share * 100).round();
         if (pct == shown) return;
@@ -899,6 +982,7 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
         );
       },
     );
+    _exporting.remove(setup.wavDir);
     return _find(it) ?? it;
   }
 
@@ -906,7 +990,7 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
     TranscriptOpened e,
     Emitter<QueueState> emit,
   ) async {
-    emit(await _openTranscript(state, e.path));
+    emit(await _openTranscript(e.path));
     _persist();
   }
 
@@ -914,9 +998,9 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
   ///
   /// JSON, субтитры и наш «текст с таймкодами» разбираются в сегменты —
   /// такую расшифровку можно пересохранить в любой другой формат.
-  Future<QueueState> _openTranscript(QueueState from, String path) async {
-    if (from.jobs.any((j) => j.path == path)) {
-      return from.copyWith(status: currentL10n().statusTranscriptAlreadyOpen);
+  Future<QueueState> _openTranscript(String path) async {
+    if (state.jobs.any((j) => j.path == path)) {
+      return state.copyWith(status: currentL10n().statusTranscriptAlreadyOpen);
     }
     final String text;
     try {
@@ -924,7 +1008,7 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
     } catch (err) {
       // Двоичный файл, чужая кодировка, исчез из-под рук.
       stderr.writeln('tsukiko: «$path» не открылся — $err');
-      return from.copyWith(
+      return state.copyWith(
         status: currentL10n().errorNotTextFile(os.basename(path)),
       );
     }
@@ -944,10 +1028,14 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
             )
           : currentL10n().statusOpenedText,
     );
+    // Состояние берём после чтения файла: пока он читался, очередь жила.
+    if (state.jobs.any((j) => j.path == path)) {
+      return state.copyWith(status: currentL10n().statusTranscriptAlreadyOpen);
+    }
     return _select(
-      from.copyWith(
-        jobs: [...from.jobs, job],
-        recent: _remember(from.recent, path),
+      state.copyWith(
+        jobs: [...state.jobs, job],
+        recent: _remember(state.recent, path),
       ),
       job,
     );
@@ -1438,9 +1526,9 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
           return null;
         }
         if (!await _yieldToDictation(it, emit)) {
-        _queueStopped = true;
-        return null;
-      }
+          _queueStopped = true;
+          return null;
+        }
         _dictationTookOver = false;
         // Диктовка кончилась, работа пошла — окошку о ней больше незачем
         // висеть, даже если его не закрыли.
@@ -1536,7 +1624,7 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
     }
   }
 
-  /// Одна запись от начала до конца. false — очередь надо остановить
+  /// Одна запись от начала до конца. false: очередь надо остановить
   /// целиком; неудача самой записи это true: соседние файлы ни при чём.
   Future<bool> _runOne(Job job, Emitter<QueueState> emit) async {
     final selected = state.optionsFor(job);
@@ -1583,7 +1671,7 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
     final base = os.join(_tmp!.path, '${_runSeq++}');
     // Чистим на запись, а не на попытку: попыток у одной записи бывает
     // несколько (упавшую сборку вычёркиваем и берём следующую, начатое
-    // досчитываем с места остановки), и сказанное первой из них — самое
+    // досчитываем с места остановки), и сказанное первой из них: самое
     // важное, что есть.
     _engineLog.clear();
     var audioPrepared = false;
@@ -1608,6 +1696,11 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
           recognized = await _recognizeWav(it, wav, opts, base, emit);
         } else {
           final enabled = plan.enabled;
+          // Все выбранные дорожки пусты: это та же «пустая запись».
+          if (enabled.every((c) => !wavHasAudio(setup.wavFor(c.number)))) {
+            _failSilent(it, emit);
+            return true;
+          }
           final parts = [...it.trackParts];
           for (var i = parts.length; i < enabled.length; i++) {
             final c = enabled[i];
@@ -1713,6 +1806,13 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
       );
       return true;
     } finally {
+      // Упавшая и отменённая запись не держит гигабайты WAV: при повторе
+      // дорожки выложатся заново.
+      final ended = _find(job);
+      if (ended != null &&
+          (ended.state == JobState.failed || ended.state == JobState.cancelled)) {
+        _dropTrackDir(ended);
+      }
       _trackDetail = null;
       _passBase = 0;
       _passSpan = 1;
@@ -2059,7 +2159,11 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
       final beside = job.besideSource;
       if (beside != null && File(beside).existsSync()) {
         await File(beside).writeAsString(
-          renderPlain(transcript.segments, false, speakers: transcript.speakers),
+          renderPlain(
+            transcript.segments,
+            false,
+            speakers: transcript.displaySpeakers,
+          ),
         );
       }
       for (final path in Sources.transcriptsFor(state.libraryPath, job.path)) {
@@ -2235,6 +2339,7 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
     if (job == null ||
         t == null ||
         t.tracks.length > 1 ||
+        (job.tracks?.info.tracks.length ?? 0) > 1 ||
         job.imported ||
         state.running) {
       return;
@@ -2450,7 +2555,9 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
     ConversationReceived e,
     Emitter<QueueState> emit,
   ) async {
-    await _onFilesAdded(FilesAdded([e.path]), emit);
+    // Разговор из диктовки это один звук, не файл с дорожками: окно выбора
+    // не нужно.
+    await _onFilesAdded(FilesAdded([e.path], askTracks: false), emit);
     // Очередь хранит путь нормализованным: на Windows сырой путь с
     // прямыми косыми иначе не найдёт запись.
     final job = _find(Job(File(normalizePath(e.path))));
@@ -2541,7 +2648,9 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
           os.join(dir, '${freeStem(dir, _stem(job.name), '.txt')}.txt');
       await File(
         path,
-      ).writeAsString(renderPlain(t.segments, false, speakers: t.speakers));
+      ).writeAsString(
+        renderPlain(t.segments, false, speakers: t.displaySpeakers),
+      );
       return (path: path, problem: null);
     } catch (e) {
       stderr.writeln('tsukiko: копия рядом с записью не легла — $e');

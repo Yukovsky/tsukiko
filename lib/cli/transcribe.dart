@@ -63,8 +63,8 @@ tsukiko-transcribe — расшифровка аудио на месте, без
                                          голосов (нужно запущенное приложение
                                          с API)
   --tracks <list|mix|выбор>              дорожки файла (запись OBS и подобные):
-                                         list — показать и выйти; mix — смешать
-                                         все в одну; 1:Юко,2:Discord — по
+                                         list показывает их и выходит; mix смешивает
+                                         все в одну; 1:Юко,2:Discord распознаёт по
                                          дорожкам с именами, +speakers после
                                          имени разделяет голоса дорожки
                                          (нужно приложение с API). Без ключа
@@ -87,7 +87,7 @@ class Args {
 
   /// «Несколько голосов». Сколько их, модель решает сама.
   bool speakers = false;
-  /// Значение `--tracks` как есть; разбор — [parseTracksSpec].
+  /// Значение `--tracks` как есть; разбор: [parseTracksSpec].
   String? tracks;
   bool json = false, quiet = false, status = false, help = false;
   String? problem;
@@ -181,7 +181,10 @@ TrackPlan parseTracksSpec(String spec, MediaInfo info) {
     }
     chosen[number] = TrackChoice(
       number: number,
-      name: colon < 0 ? '' : item.substring(colon + 1).trim(),
+      // Без имени: title дорожки из файла, иначе «Дорожка N» позже.
+      name: colon < 0 || item.substring(colon + 1).trim().isEmpty
+          ? (info.tracks.where((t) => t.number == number).first.title ?? '')
+          : item.substring(colon + 1).trim(),
       diarize: diarize,
     );
   }
@@ -200,22 +203,52 @@ String tracksWarning(int count) {
       'распознана только первая; список: --tracks list';
 }
 
-/// Дорожки файла для `--tracks list`.
-String describeTracks(MediaInfo info, {bool json = false, String file = ''}) {
-  if (json) {
-    return const JsonEncoder.withIndent('  ').convert({
-      'file': file,
-      'durationMs': info.durationMs,
-      'tracks': [for (final t in info.tracks) t.toJson()],
-    });
+/// Дорожки файла для `--tracks list`: JSON из спецификации. [analysis]
+/// по позиции в `info.tracks` (громкость и тишина); null: не мерили.
+String describeTracks(
+  MediaInfo info, {
+  String file = '',
+  List<TrackAnalysis?> analysis = const [],
+}) => const JsonEncoder.withIndent('  ').convert({
+  'file': file,
+  'durationMs': info.durationMs,
+  'tracks': [
+    for (var i = 0; i < info.tracks.length; i++)
+      {
+        ...info.tracks[i].toJson(),
+        if (i < analysis.length && analysis[i] != null) ...{
+          'loudnessDb': double.parse(analysis[i]!.loudnessDb.toStringAsFixed(1)),
+          'silent': analysis[i]!.silent,
+        },
+      },
+  ],
+});
+
+/// Выложить дорожки и померить громкость: для `--tracks list`.
+Future<List<TrackAnalysis>> measureTracks(
+  String path,
+  MediaInfo info,
+  void Function(String) say,
+) async {
+  final tmp = await Directory.systemTemp.createTemp('tsukiko-cli-tracks-$pid-');
+  try {
+    say('готовлю дорожки…');
+    await os.exportTracks(
+      path,
+      [for (final t in info.tracks) t.number],
+      tmp.path,
+      onProgress: (p) => say('дорожки: ${(p * 100).round()}%'),
+    );
+    say('меряю громкость…');
+    return [
+      for (final t in info.tracks)
+        await analyzeWav(os.join(tmp.path, 'track${t.number}.wav')),
+    ];
+  } finally {
+    try {
+      tmp.deleteSync(recursive: true);
+    } catch (_) {}
   }
-  return [
-    for (final t in info.tracks)
-      '${t.number}  ${t.title ?? t.handler ?? 'Дорожка ${t.number}'}  '
-          '(${t.channels == 1 ? 'моно' : t.channels == 2 ? 'стерео' : '${t.channels} кан.'}'
-          '${t.codec.isEmpty ? '' : ', ${t.codec}'}'
-          '${t.sampleRate > 0 ? ', ${t.sampleRate} Гц' : ''})',
-  ].join('\n');
 }
 
 /// Настройки приложения. Читаем напрямую, а не через `core/settings.dart`:
@@ -420,7 +453,7 @@ Future<Transcript> transcribeHere(
   final base = os.join(tmp.path, 'run');
   try {
     await waitForFreeModel(say);
-    // [wav] — уже готовая дорожка: перекладывать звук незачем.
+    // [wav]: уже готовая дорожка: перекладывать звук незачем.
     final wavPath = wav ?? await os.toWav(file, '$base.wav');
     // Подготовка звука занимает секунды — за это время диктовка могла
     // начаться. Спрашиваем ещё раз вплотную к запуску.
@@ -556,10 +589,15 @@ Future<int> run(List<String> argv) async {
   final format = formatById(a.format);
 
   try {
-    final info = await os.probeAudio(path);
+    // Пробуем только контейнеры, где дорожек бывает несколько (как очередь).
+    final canHaveTracks = containerExt.contains(_extOf(path));
+    final info = canHaveTracks || a.tracks == 'list'
+        ? await os.probeAudio(path)
+        : null;
     if (a.tracks == 'list') {
       if (info == null) throw Exception('не удалось прочитать дорожки файла');
-      stdout.writeln(describeTracks(info, json: a.json, file: path));
+      final analysis = await measureTracks(path, info, say);
+      stdout.writeln(describeTracks(info, file: path, analysis: analysis));
       return 0;
     }
     TrackPlan? plan;
@@ -646,7 +684,7 @@ Future<Transcript> _own(String path, Args a, void Function(String) say,
   }
   var t = plan == null
       ? await transcribeHere(path, o, say)
-      : await _ownTracks(path, plan, o, say);
+      : await transcribeTracks(path, plan, o, say);
   if (vocabEnabled && vocab.isNotEmpty) {
     t = t.applyVocabulary(vocab);
   }
@@ -655,9 +693,15 @@ Future<Transcript> _own(String path, Args a, void Function(String) say,
 
 /// По дорожкам или смесью: все нужные дорожки выкладываются за один проход
 /// по файлу, дальше каждая (или смесь) идёт через [transcribeHere].
-Future<Transcript> _ownTracks(
+String _extOf(String path) {
+  final dot = path.lastIndexOf('.');
+  return dot < 0 ? '' : path.substring(dot).toLowerCase();
+}
+
+/// Расшифровать дорожки по плану (своим ходом).
+Future<Transcript> transcribeTracks(
     String path, TrackPlan plan, RunOptions o, void Function(String) say) async {
-  final tmp = await Directory.systemTemp.createTemp('tsukiko-tracks-');
+  final tmp = await Directory.systemTemp.createTemp('tsukiko-cli-tracks-$pid-');
   try {
     final enabled = [
       for (final c in plan.enabled)
@@ -667,17 +711,27 @@ Future<Transcript> _ownTracks(
     await os.exportTracks(path, [for (final c in enabled) c.number], tmp.path,
         onProgress: (p) => say('дорожки: ${(p * 100).round()}%'));
     String wavOf(TrackChoice c) => os.join(tmp.path, 'track${c.number}.wav');
+    // Пустые дорожки пропускаются, как в очереди; все пустые: ошибка
+    // как у тихой записи.
+    final spoken = [
+      for (final c in enabled)
+        if (wavHasAudio(wavOf(c))) c,
+    ];
+    if (spoken.isEmpty) {
+      throw Exception('в записи тишина: нечего расшифровывать');
+    }
     if (plan.mode == TrackMode.mix) {
       final mixed = os.join(tmp.path, 'mix.wav');
-      await mixWavs([for (final c in enabled) wavOf(c)], mixed);
-      return transcribeHere(path, o, say, wav: mixed);
+      await mixWavs([for (final c in spoken) wavOf(c)], mixed);
+      // await обязателен: finally ниже удалит папку вместе с mix.wav.
+      return await transcribeHere(path, o, say, wav: mixed);
     }
     final parts = <({TrackChoice track, Transcript part})>[];
-    for (var i = 0; i < enabled.length; i++) {
-      say('дорожка ${i + 1} из ${enabled.length}: ${enabled[i].name}');
+    for (var i = 0; i < spoken.length; i++) {
+      say('дорожка ${i + 1} из ${spoken.length}: ${spoken[i].name}');
       parts.add((
-        track: enabled[i],
-        part: await transcribeHere(path, o, say, wav: wavOf(enabled[i])),
+        track: spoken[i],
+        part: await transcribeHere(path, o, say, wav: wavOf(spoken[i])),
       ));
     }
     return mergeTracks(parts);

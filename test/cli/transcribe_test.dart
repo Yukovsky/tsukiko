@@ -1,11 +1,14 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tsukiko/cli/transcribe.dart';
 import 'package:tsukiko/core/tracks.dart';
+import 'package:tsukiko/core/whisper.dart';
 import 'package:tsukiko/platform/os.dart';
 
 import '../support/fake_os.dart';
+import '../support/wav.dart';
 
 /// `tsukiko-transcribe` — расшифровка без приложения.
 ///
@@ -40,12 +43,18 @@ void main() {
     for (final f in pure) {
       // Именно импорт, а не любое упоминание: про Flutter в этих файлах
       // написано прозой, и как раз затем, чтобы его сюда не втащили.
-      expect(File(f).readAsStringSync(), isNot(contains("import 'package:flutter")),
-          reason: '$f тянет Flutter — tsukiko-transcribe больше не соберётся');
+      expect(
+        File(f).readAsStringSync(),
+        isNot(contains("import 'package:flutter")),
+        reason: '$f тянет Flutter: tsukiko-transcribe больше не соберётся',
+      );
       // Нативной библиотеки sherpa у программы расшифровки тоже нет:
       // разметка голосов живёт в `core/diarization/diarizer.dart`.
-      expect(File(f).readAsStringSync(), isNot(contains("import 'package:sherpa")),
-          reason: '$f тянет sherpa-onnx — ему не место в tsukiko-transcribe');
+      expect(
+        File(f).readAsStringSync(),
+        isNot(contains("import 'package:sherpa")),
+        reason: '$f тянет sherpa-onnx: ему не место в tsukiko-transcribe',
+      );
     }
   });
 
@@ -59,7 +68,10 @@ void main() {
 
     test('молчаливого отказа не бывает: на каждую беду своя жалоба', () {
       expect(parseArgs([]).problem, contains('какой файл'));
-      expect(parseArgs(['--format', 'docx', 'а.m4a']).problem, contains('docx'));
+      expect(
+        parseArgs(['--format', 'docx', 'а.m4a']).problem,
+        contains('docx'),
+      );
       expect(parseArgs(['--выдумка', 'а.m4a']).problem, contains('незнакомый'));
       expect(parseArgs(['а.m4a', 'б.m4a']).problem, contains('один файл'));
       expect(parseArgs(['--lang']).problem, isNotNull);
@@ -117,13 +129,16 @@ void main() {
     test('пропавшая модель заменяется той, что лежит в папке', () {
       File(os.join(os.modelsDir, 'ggml-base.bin')).writeAsStringSync('модель');
       // Модель распознавания пауз речью не занимается — в замену не годится.
-      File(os.join(os.modelsDir, 'ggml-silero-v5.1.2.bin'))
-          .writeAsStringSync('пауза');
+      File(
+        os.join(os.modelsDir, 'ggml-silero-v5.1.2.bin'),
+      ).writeAsStringSync('пауза');
       File(os.join(os.supportDir, 'settings.json'))
         ..createSync(recursive: true)
         ..writeAsStringSync('{"model":"/которой/нет.bin"}');
-      expect(optionsFrom(parseArgs(['а.m4a'])).model,
-          os.join(os.modelsDir, 'ggml-base.bin'));
+      expect(
+        optionsFrom(parseArgs(['а.m4a'])).model,
+        os.join(os.modelsDir, 'ggml-base.bin'),
+      );
     });
 
     test('GGUF-модель NeMo тоже берётся из папки приложения', () {
@@ -176,7 +191,11 @@ void main() {
 
     test('ошибки: номер вне списка, пустой элемент, дубль, не число', () {
       for (final bad in ['4:X', '1:A,,2:B', '1,1', 'x:y', '']) {
-        expect(() => parseTracksSpec(bad, info), throwsFormatException, reason: bad);
+        expect(
+          () => parseTracksSpec(bad, info),
+          throwsFormatException,
+          reason: bad,
+        );
       }
     });
 
@@ -186,12 +205,123 @@ void main() {
       expect(tracksWarning(3), contains('--tracks list'));
     });
 
-    test('list: человекочитаемо и JSON', () {
-      expect(describeTracks(info), contains('1  Дорожка 1  (стерео'));
-      expect(describeTracks(info, json: true, file: 'a.mp4'), contains('"tracks"'));
+    test('list: JSON с громкостью, тишиной и handler', () {
+      final withHandler = MediaInfo(
+        durationMs: 1000,
+        tracks: [
+          AudioTrack(number: 1, channels: 2, handler: 'OBS Audio Handler'),
+          AudioTrack(number: 2, channels: 2),
+        ],
+      );
+      final json =
+          jsonDecode(
+                describeTracks(
+                  withHandler,
+                  file: 'a.mp4',
+                  analysis: const [
+                    TrackAnalysis(
+                      loudnessDb: -25.64,
+                      silent: false,
+                      envelope: [],
+                    ),
+                    TrackAnalysis(loudnessDb: -91, silent: true, envelope: []),
+                  ],
+                ),
+              )
+              as Map;
+      final tracks = json['tracks'] as List;
+      expect(json['durationMs'], 1000);
+      expect(tracks[0]['handler'], 'OBS Audio Handler');
+      expect(tracks[0]['loudnessDb'], -25.6);
+      expect(tracks[0]['silent'], isFalse);
+      expect(tracks[1]['silent'], isTrue);
+    });
+
+    test('имя без «:имя» берётся из title, handler именем не считается', () {
+      final titled = MediaInfo(
+        durationMs: 1,
+        tracks: [
+          AudioTrack(
+            number: 1,
+            channels: 2,
+            title: 'Микрофон',
+            handler: 'OBS Audio Handler',
+          ),
+          AudioTrack(number: 2, channels: 2, handler: 'OBS Audio Handler'),
+        ],
+      );
+      final p = parseTracksSpec('1,2', titled);
+      expect(p.tracks.map((c) => c.name), ['Микрофон', '']);
+    });
+
+    group('свой ход по дорожкам', () {
+      late Directory tmp;
+      setUp(() {
+        tmp = Directory.systemTemp.createTempSync('tsukiko-cli-tracks');
+        fakeProcesses = const [];
+        // Движок падает, если его WAV уже убрали: так видно, что папку
+        // с дорожками удалили до распознавания.
+        final engine = File(os.join(os.engineDir, 'tsukiko-recognizer'));
+        engine.parent.createSync(recursive: true);
+        engine.writeAsStringSync('''#!/bin/sh
+while [ \$# -gt 0 ]; do
+  case "\$1" in -of) shift; OF="\$1";; esac
+  LAST="\$1"; shift
+done
+[ -f "\$LAST" ] || exit 3
+printf '{"result":{"language":"ru"},"transcription":[{"offsets":{"from":0,"to":1000},"text":" said %s"}]}' "\$(basename "\$LAST" .wav)" > "\$OF.json"
+''');
+        Process.runSync('chmod', ['+x', engine.path]);
+        fakeExport = (src, numbers, dir, _) async {
+          for (final n in numbers) {
+            writeWav(
+              os.join(dir, 'track$n.wav'),
+              seconds: n == 3 ? 0 : 1,
+              hz: 200.0 * n,
+            );
+          }
+        };
+      });
+      tearDown(() => tmp.deleteSync(recursive: true));
+
+      final info = MediaInfo(
+        durationMs: 1000,
+        tracks: [
+          for (var i = 1; i <= 3; i++) AudioTrack(number: i, channels: 2),
+        ],
+      );
+      const opts = RunOptions(model: '/m.bin', lang: 'ru', threads: 2);
+
+      test('mix: смешанный WAV доживает до движка', () async {
+        final t = await transcribeTracks(
+          '/a.mp4',
+          parseTracksSpec('mix', info),
+          opts,
+          (_) {},
+        );
+        expect(t.segments.single.text, 'said mix');
+      });
+
+      test('по дорожкам: пустая пропускается', () async {
+        final t = await transcribeTracks(
+          '/a.mp4',
+          parseTracksSpec('1:А,2:Б,3:В', info),
+          opts,
+          (_) {},
+        );
+        expect(t.tracks.map((k) => k.name), ['А', 'Б']);
+        expect(t.segments.map((s) => s.track), [1, 2]);
+      });
+
+      test('все выбранные дорожки пусты: ошибка про тишину', () async {
+        expect(
+          transcribeTracks('/a.mp4', parseTracksSpec('3', info), opts, (_) {}),
+          throwsA(predicate((e) => '$e'.contains('тишина'))),
+        );
+      });
     });
   });
-
 }
 
-String _json(String s) => '"${s.replaceAll(r'\', r'\\').replaceAll('"', r'\"')}"';
+String _json(String s) =>
+    '"${s.replaceAll(r'\', r'\\').replaceAll('"', r'\"')}"';

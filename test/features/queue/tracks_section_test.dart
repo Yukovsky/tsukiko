@@ -44,11 +44,38 @@ void main() {
     );
     expect(find.text('ДОРОЖКИ'), findsOneWidget);
     expect(find.byType(MacosTextField), findsNWidgets(2));
+    expect(
+      find.bySemanticsLabel(RegExp('Скрыть реплики дорожки Discord')),
+      findsOneWidget,
+    );
 
-    await tester.enterText(find.byType(MacosTextField).last, ' Discord, участники ');
+    await tester.enterText(
+      find.byType(MacosTextField).last,
+      ' Discord, участники ',
+    );
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pump();
     expect(renamed, [(2, 'Discord, участники')]);
+
+    // Родитель сохранил новое имя: поле то же, текст не сбрасывается.
+    final field = tester.state(find.byType(MacosTextField).last);
+    await tester.pumpWidget(
+      _app(
+        TracksSection(
+          transcript: _t.copyWith(
+            tracks: const [
+              TranscriptTrack(1, 'Юко'),
+              TranscriptTrack(2, 'Discord, участники'),
+            ],
+          ),
+          hidden: const {},
+          onRename: (n, name) => renamed.add((n, name)),
+          onToggleHidden: (_) {},
+        ),
+      ),
+    );
+    expect(tester.state(find.byType(MacosTextField).last), same(field));
+    expect(renamed, hasLength(1));
 
     // Пустое имя не сохраняется: поле возвращает прежнее.
     await tester.enterText(find.byType(MacosTextField).first, '  ');
@@ -78,9 +105,9 @@ void main() {
 
     final left = visibleSegments(_t.segments, hidden: hidden);
     expect(left.map((s) => s.text), ['да']);
-    expect(
-      visibleSegments(_t.segments, query: 'да').map((s) => s.text),
-      ['ну давайте', 'да'],
-    );
+    expect(visibleSegments(_t.segments, query: 'да').map((s) => s.text), [
+      'ну давайте',
+      'да',
+    ]);
   });
 }

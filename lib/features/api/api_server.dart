@@ -310,32 +310,50 @@ class ApiServer {
 
     final tracks = json['tracks'];
     if (tracks != null && tracks is! Map) {
-      return _send(req, 400, {'error': '«tracks» — объект плана дорожек'});
+      return _send(req, 400, {'error': '«tracks»: объект плана дорожек'});
     }
 
     String? warning;
-    if (_job(path) == null) {
-      // Без окна выбора дорожек: как до их появления, либо по плану из запроса.
-      _bloc.add(FilesAdded([path], askTracks: false));
-      if (await _until(() => _job(path), const Duration(seconds: 5)) == null) {
-        return _send(req, 500, {'error': 'файл не встал в очередь'});
-      }
+    final existing = _job(path);
+    if (existing == null) {
+      // Дорожки читаем один раз и до постановки в очередь: неверный план
+      // это 400, а не запись, ушедшая считаться первой дорожкой.
       final info = await os.probeAudio(path);
       final many = info != null && info.tracks.length > 1;
+      TrackPlan? plan;
       if (tracks is Map && many) {
-        _bloc.add(
-          TracksChosen(path, TrackPlan.fromJson(tracks.cast<String, Object?>())),
-        );
-        await _until(
-          () => _job(path)?.tracks?.plan,
-          const Duration(seconds: 5),
-        );
+        final bad = validateTrackPlan(tracks.cast<String, Object?>(), info);
+        if (bad != null) return _send(req, 400, {'error': bad});
+        plan = TrackPlan.fromJson(tracks.cast<String, Object?>());
       } else if (tracks is Map) {
         warning = 'в файле нет нескольких дорожек, распознана первая';
       } else if (many) {
         warning =
             'в файле ${info.tracks.length} звуковых дорожек, распознана только '
             'первая; план дорожек передаётся полем «tracks»';
+      }
+      // Без окна выбора: с планом запись сразу запускаема, без плана как
+      // раньше (первая дорожка).
+      _bloc.add(FilesAdded([path], askTracks: false, plan: plan, info: info));
+      if (await _until(() => _job(path), const Duration(seconds: 5)) == null) {
+        return _send(req, 500, {'error': 'файл не встал в очередь'});
+      }
+    } else if (tracks is Map) {
+      final setup = existing.tracks;
+      if (setup != null && setup.pending) {
+        // Запись ждёт выбора в окне: план из запроса и есть выбор.
+        final bad = validateTrackPlan(tracks.cast<String, Object?>(), setup.info);
+        if (bad != null) return _send(req, 400, {'error': bad});
+        _bloc.add(
+          TracksChosen(path, TrackPlan.fromJson(tracks.cast<String, Object?>())),
+        );
+        await _until(
+          () => _job(path)?.tracks?.pending == false,
+          const Duration(seconds: 5),
+          until: true,
+        );
+      } else {
+        warning = 'запись уже в очереди, план дорожек не применён';
       }
     }
     if (diarize is bool) {
@@ -474,4 +492,31 @@ extension on Job {
         'text': raw,
     };
   }
+}
+
+/// Проверка плана дорожек из запроса. null: годится. Иначе понятная
+/// причина для ответа 400.
+String? validateTrackPlan(Map<String, Object?> json, MediaInfo info) {
+  final raw = json['tracks'];
+  if (raw is! List || raw.isEmpty) {
+    return '«tracks.tracks»: непустой список дорожек';
+  }
+  final numbers = {for (final t in info.tracks) t.number};
+  final seen = <int>{};
+  var enabled = 0;
+  for (final t in raw) {
+    final n = t is Map ? t['number'] : null;
+    if (n is! int) return 'у дорожки в плане нет целого «number»';
+    if (!numbers.contains(n)) {
+      return 'в файле нет дорожки $n (есть: ${numbers.join(', ')})';
+    }
+    if (!seen.add(n)) return 'дорожка $n повторена в плане';
+    if ((t as Map)['enabled'] != false) enabled++;
+  }
+  if (enabled == 0) return 'в плане все дорожки выключены';
+  final mode = json['mode'];
+  if (mode != null && mode != 'separate' && mode != 'mix') {
+    return '«mode»: separate или mix';
+  }
+  return null;
 }

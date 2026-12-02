@@ -1972,5 +1972,19 @@
   "@tracksBadge": {"placeholders": {"count": {"type": "int"}}},
   "tracksSectionTitle": "Дорожки",
   "trackHideTooltip": "Скрыть реплики",
-  "trackShowTooltip": "Показать реплики"
+  "trackShowTooltip": "Показать реплики",
+  "trackEnableLabel": "Включить дорожку {n}",
+  "@trackEnableLabel": {"placeholders": {"n": {"type": "int"}}},
+  "trackPlayLabel": "Прослушать дорожку {name}",
+  "@trackPlayLabel": {"placeholders": {"name": {"type": "String"}}},
+  "tracksPlayAllLabel": "Прослушать выбранные дорожки",
+  "tracksPositionLabel": "Место прослушивания",
+  "trackHideLabel": "Скрыть реплики дорожки {name}",
+  "@trackHideLabel": {"placeholders": {"name": {"type": "String"}}},
+  "trackShowLabel": "Показать реплики дорожки {name}",
+  "@trackShowLabel": {"placeholders": {"name": {"type": "String"}}},
+  "tracksPrepareFailed": "Не удалось подготовить дорожки: {reason}",
+  "@tracksPrepareFailed": {"placeholders": {"reason": {"type": "String"}}},
+  "tracksAllHidden": "Все дорожки скрыты",
+  "tracksAllHiddenHint": "Вернуть реплики можно глазом в разделе «Дорожки» справа."
 }

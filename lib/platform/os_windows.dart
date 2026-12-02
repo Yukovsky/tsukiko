@@ -517,14 +517,14 @@ class WindowsOs implements Os {
       Directory? staging,
     })
   >
-  _prepareFfmpeg(String src, String dst) async {
+  _prepareFfmpeg(String src, String? dst) async {
     final bundledFfmpeg = join(engineDir, 'ffmpeg.exe');
     final systemFfmpeg = findExecutable('ffmpeg');
     final hasBundled = File(bundledFfmpeg).existsSync();
     final ffmpeg = hasBundled ? bundledFfmpeg : (systemFfmpeg ?? 'ffmpeg');
     Directory? staging;
     var input = processPath(src);
-    var output = processPath(dst);
+    var output = dst == null ? '' : processPath(dst);
     String? cwd;
     if (!_isAscii(input) || !_isAscii(output)) {
       staging = await Directory.systemTemp.createTemp('tsukiko-audio-');
@@ -535,7 +535,25 @@ class WindowsOs implements Os {
           ? suffix
           : '';
       final inputName = 'input$safeSuffix';
-      await File(src).copy(join(staging.path, inputName));
+      try {
+        // Дорожки часового видео весят гигабайты: копия не нужна, если
+        // хватит жёсткой ссылки (тот же том NTFS). Не вышло: копия.
+        final link = await Process.run('cmd', [
+          '/c',
+          'mklink',
+          '/H',
+          join(staging.path, inputName),
+          src,
+        ]);
+        if (link.exitCode != 0) {
+          await File(src).copy(join(staging.path, inputName));
+        }
+      } catch (_) {
+        try {
+          staging.deleteSync(recursive: true);
+        } catch (_) {}
+        rethrow;
+      }
       input = inputName;
       output = 'output.wav';
       cwd = staging.path;
@@ -551,21 +569,32 @@ class WindowsOs implements Os {
     );
   }
 
+  /// Встроенный ffmpeg, а за ним системный: встроенный мог не запуститься
+  /// (нет DLL), тогда пробуем второй, как в [toWav].
+  List<String> _ffmpegCandidates(String ffmpeg, String? system, bool hasBundled) => [
+    ffmpeg,
+    if (hasBundled && system != null && system != ffmpeg) system,
+  ];
+
   @override
   Future<MediaInfo?> probeAudio(String src) async {
     Directory? staging;
     try {
-      final f = await _prepareFfmpeg(src, 'probe.wav');
+      final f = await _prepareFfmpeg(src, null);
       staging = f.staging;
       // Код выхода 1 это норма: выходного файла нет, ffmpeg ругается и
       // печатает всё, что знает, в stderr.
-      final r = await Process.run(
-        f.ffmpeg,
-        ['-hide_banner', '-i', f.input],
-        workingDirectory: f.cwd,
-        stderrEncoding: systemEncoding,
-      );
-      return parseFfmpegProbe('${r.stderr}');
+      ProcessResult? r;
+      for (final exe in _ffmpegCandidates(f.ffmpeg, f.system, f.hasBundled)) {
+        r = await Process.run(
+          exe,
+          ['-hide_banner', '-i', f.input],
+          workingDirectory: f.cwd,
+          stderrEncoding: systemEncoding,
+        );
+        if (r.exitCode == 0 || r.exitCode == 1) break;
+      }
+      return parseFfmpegProbe('${r!.stderr}');
     } catch (error) {
       Log.warn('OS', 'Не удалось прочитать дорожки $src: $error');
       return null;
@@ -582,10 +611,15 @@ class WindowsOs implements Os {
     List<int> numbers,
     String dir, {
     void Function(double share)? onProgress,
+    void Function(Process process)? onProcess,
   }) async {
-    final f = await _prepareFfmpeg(src, join(dir, 'track${numbers.first}.wav'));
+    final f = await _prepareFfmpeg(src, null);
+    // Выходы сразу в [dir], если путь доедет до ffmpeg; иначе во временную
+    // папку под короткими именами и копия.
+    final direct = _isAscii(processPath(join(dir, 'track${numbers.first}.wav')));
+    final outDir = direct ? null : (f.staging ?? await Directory.systemTemp.createTemp('tsukiko-tracks-out-'));
+    final cwd = f.cwd ?? outDir?.path;
     try {
-      final staged = f.staging != null;
       final args = ['-hide_banner', '-y', '-i', f.input];
       for (final n in numbers) {
         args.addAll([
@@ -598,46 +632,49 @@ class WindowsOs implements Os {
           '16000',
           '-c:a',
           'pcm_s16le',
-          staged ? 'track$n.wav' : processPath(join(dir, 'track$n.wav')),
+          direct ? processPath(join(dir, 'track$n.wav')) : 'track$n.wav',
         ]);
       }
-      final proc = await Process.start(
-        f.ffmpeg,
-        args,
-        workingDirectory: f.cwd,
-      );
-      unawaited(proc.stdout.drain<void>());
+      int code = -1;
       final log = StringBuffer();
-      var duration = 0;
-      await for (final line
-          in proc.stderr
-              .transform(systemEncoding.decoder)
-              .transform(const LineSplitter())) {
-        log.writeln(line);
-        duration = duration > 0 ? duration : (_ffmpegDuration(line) ?? 0);
-        final t = RegExp(r'time=(\d+):(\d+):(\d+(?:\.\d+)?)').firstMatch(line);
-        if (t != null && duration > 0) {
-          final ms =
-              (int.parse(t[1]!) * 3600 +
-                  int.parse(t[2]!) * 60 +
-                  double.parse(t[3]!)) *
-              1000;
-          onProgress?.call((ms / duration).clamp(0.0, 1.0));
+      for (final exe in _ffmpegCandidates(f.ffmpeg, f.system, f.hasBundled)) {
+        log.clear();
+        final proc = await Process.start(exe, args, workingDirectory: cwd);
+        onProcess?.call(proc);
+        unawaited(proc.stdout.drain<void>());
+        var duration = 0;
+        await for (final line
+            in proc.stderr
+                .transform(systemEncoding.decoder)
+                .transform(const LineSplitter())) {
+          log.writeln(line);
+          duration = duration > 0 ? duration : (_ffmpegDuration(line) ?? 0);
+          final t = RegExp(r'time=(\d+):(\d+):(\d+(?:\.\d+)?)').firstMatch(line);
+          if (t != null && duration > 0) {
+            final ms =
+                (int.parse(t[1]!) * 3600 +
+                    int.parse(t[2]!) * 60 +
+                    double.parse(t[3]!)) *
+                1000;
+            onProgress?.call((ms / duration).clamp(0.0, 1.0));
+          }
         }
+        code = await proc.exitCode;
+        if (code == 0) break;
       }
-      final code = await proc.exitCode;
       if (code != 0) {
         throw StateError('ffmpeg не выложил дорожки ($code): ${log.toString().trim()}');
       }
-      if (staged) {
+      if (!direct) {
         for (final n in numbers) {
-          await File(join(f.staging!.path, 'track$n.wav')).copy(join(dir, 'track$n.wav'));
+          await File(join(outDir!.path, 'track$n.wav')).copy(join(dir, 'track$n.wav'));
         }
       }
       onProgress?.call(1);
     } finally {
       try {
         f.staging?.deleteSync(recursive: true);
+        if (outDir != f.staging) outDir?.deleteSync(recursive: true);
       } catch (_) {}
     }
   }
