@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
@@ -501,6 +502,156 @@ class WindowsOs implements Os {
 
   // ── звук ──────────────────────────────────────────────────────────────────
 
+  /// Общая часть вызовов ffmpeg: сам ffmpeg и пути, которые переживут argv
+  /// в системной кодировке. Для не-ASCII путей исходник копируется в
+  /// временную папку под латинским именем, [output] получает короткое имя
+  /// там же (после работы его забирают из `staging`).
+  Future<
+    ({
+      String ffmpeg,
+      String? system,
+      bool hasBundled,
+      String input,
+      String output,
+      String? cwd,
+      Directory? staging,
+    })
+  >
+  _prepareFfmpeg(String src, String dst) async {
+    final bundledFfmpeg = join(engineDir, 'ffmpeg.exe');
+    final systemFfmpeg = findExecutable('ffmpeg');
+    final hasBundled = File(bundledFfmpeg).existsSync();
+    final ffmpeg = hasBundled ? bundledFfmpeg : (systemFfmpeg ?? 'ffmpeg');
+    Directory? staging;
+    var input = processPath(src);
+    var output = processPath(dst);
+    String? cwd;
+    if (!_isAscii(input) || !_isAscii(output)) {
+      staging = await Directory.systemTemp.createTemp('tsukiko-audio-');
+      final srcName = basename(src);
+      final dot = srcName.lastIndexOf('.');
+      final suffix = dot < 0 ? '' : srcName.substring(dot).toLowerCase();
+      final safeSuffix = RegExp(r'^\.[a-z0-9]{1,8}$').hasMatch(suffix)
+          ? suffix
+          : '';
+      final inputName = 'input$safeSuffix';
+      await File(src).copy(join(staging.path, inputName));
+      input = inputName;
+      output = 'output.wav';
+      cwd = staging.path;
+    }
+    return (
+      ffmpeg: ffmpeg,
+      system: systemFfmpeg,
+      hasBundled: hasBundled,
+      input: input,
+      output: output,
+      cwd: cwd,
+      staging: staging,
+    );
+  }
+
+  @override
+  Future<MediaInfo?> probeAudio(String src) async {
+    Directory? staging;
+    try {
+      final f = await _prepareFfmpeg(src, 'probe.wav');
+      staging = f.staging;
+      // Код выхода 1 это норма: выходного файла нет, ffmpeg ругается и
+      // печатает всё, что знает, в stderr.
+      final r = await Process.run(
+        f.ffmpeg,
+        ['-hide_banner', '-i', f.input],
+        workingDirectory: f.cwd,
+        stderrEncoding: systemEncoding,
+      );
+      return parseFfmpegProbe('${r.stderr}');
+    } catch (error) {
+      Log.warn('OS', 'Не удалось прочитать дорожки $src: $error');
+      return null;
+    } finally {
+      try {
+        staging?.deleteSync(recursive: true);
+      } catch (_) {}
+    }
+  }
+
+  @override
+  Future<void> exportTracks(
+    String src,
+    List<int> numbers,
+    String dir, {
+    void Function(double share)? onProgress,
+  }) async {
+    final f = await _prepareFfmpeg(src, join(dir, 'track${numbers.first}.wav'));
+    try {
+      final staged = f.staging != null;
+      final args = ['-hide_banner', '-y', '-i', f.input];
+      for (final n in numbers) {
+        args.addAll([
+          '-map',
+          '0:a:${n - 1}',
+          '-vn',
+          '-ac',
+          '1',
+          '-ar',
+          '16000',
+          '-c:a',
+          'pcm_s16le',
+          staged ? 'track$n.wav' : processPath(join(dir, 'track$n.wav')),
+        ]);
+      }
+      final proc = await Process.start(
+        f.ffmpeg,
+        args,
+        workingDirectory: f.cwd,
+      );
+      unawaited(proc.stdout.drain<void>());
+      final log = StringBuffer();
+      var duration = 0;
+      await for (final line
+          in proc.stderr
+              .transform(systemEncoding.decoder)
+              .transform(const LineSplitter())) {
+        log.writeln(line);
+        duration = duration > 0 ? duration : (_ffmpegDuration(line) ?? 0);
+        final t = RegExp(r'time=(\d+):(\d+):(\d+(?:\.\d+)?)').firstMatch(line);
+        if (t != null && duration > 0) {
+          final ms =
+              (int.parse(t[1]!) * 3600 +
+                  int.parse(t[2]!) * 60 +
+                  double.parse(t[3]!)) *
+              1000;
+          onProgress?.call((ms / duration).clamp(0.0, 1.0));
+        }
+      }
+      final code = await proc.exitCode;
+      if (code != 0) {
+        throw StateError('ffmpeg не выложил дорожки ($code): ${log.toString().trim()}');
+      }
+      if (staged) {
+        for (final n in numbers) {
+          await File(join(f.staging!.path, 'track$n.wav')).copy(join(dir, 'track$n.wav'));
+        }
+      }
+      onProgress?.call(1);
+    } finally {
+      try {
+        f.staging?.deleteSync(recursive: true);
+      } catch (_) {}
+    }
+  }
+
+  @override
+  Future<Process> playWav(String wav) {
+    final path = processPath(wav).replaceAll("'", "''");
+    return Process.start('powershell', [
+      '-NoProfile',
+      '-Command',
+      "(New-Object Media.SoundPlayer '$path').PlaySync()",
+    ]);
+  }
+
   /// Перекладывание любого звука в 16 кГц моно WAV через ffmpeg.
   ///
   /// Сначала проверяется легковесный встроенный ffmpeg.exe из engineDir,
@@ -512,45 +663,14 @@ class WindowsOs implements Os {
   ///
   /// Ошибку конвертации показываем явно: MP4 нельзя передавать движку как WAV.
   @override
-  Future<MediaInfo?> probeAudio(String src) async => null;
-
-  @override
-  Future<void> exportTracks(
-    String src,
-    List<int> numbers,
-    String dir, {
-    void Function(double share)? onProgress,
-  }) => throw UnsupportedError('exportTracks');
-
-  @override
-  Future<Process> playWav(String wav) => throw UnsupportedError('playWav');
-
-  @override
   Future<String> toWav(String src, String dst) async {
-    final bundledFfmpeg = join(engineDir, 'ffmpeg.exe');
-    final systemFfmpeg = findExecutable('ffmpeg');
-    final hasBundled = File(bundledFfmpeg).existsSync();
-    var ffmpeg = hasBundled ? bundledFfmpeg : (systemFfmpeg ?? 'ffmpeg');
-
-    Directory? staging;
-    var input = processPath(src);
-    var output = processPath(dst);
-    String? workingDirectory;
+    final f = await _prepareFfmpeg(src, dst);
+    final hasBundled = f.hasBundled, systemFfmpeg = f.system;
+    var ffmpeg = f.ffmpeg;
+    final staging = f.staging;
+    final input = f.input, output = f.output;
+    final workingDirectory = f.cwd;
     try {
-      if (!_isAscii(input) || !_isAscii(output)) {
-        staging = await Directory.systemTemp.createTemp('tsukiko-audio-');
-        final srcName = basename(src);
-        final dot = srcName.lastIndexOf('.');
-        final suffix = dot < 0 ? '' : srcName.substring(dot).toLowerCase();
-        final safeSuffix = RegExp(r'^\.[a-z0-9]{1,8}$').hasMatch(suffix)
-            ? suffix
-            : '';
-        final inputName = 'input$safeSuffix';
-        await File(src).copy(join(staging.path, inputName));
-        input = inputName;
-        output = 'output.wav';
-        workingDirectory = staging.path;
-      }
       final ffmpegArgs = [
         '-y',
         '-i',
@@ -572,7 +692,7 @@ class WindowsOs implements Os {
 
       // Если встроенный ffmpeg завершился из-за отсутствия DLL (-1073741515 / 0xC0000135)
       // или другой ошибки запуска, и в системе есть свой ffmpeg — пробуем его.
-      if (r.exitCode != 0 && hasBundled && systemFfmpeg != null && systemFfmpeg != bundledFfmpeg) {
+      if (r.exitCode != 0 && hasBundled && systemFfmpeg != null && systemFfmpeg != join(engineDir, 'ffmpeg.exe')) {
         Log.warn(
           'OS',
           'Встроенный ffmpeg завершился с кодом ${r.exitCode}, '
@@ -853,4 +973,94 @@ int? discreteVulkanDevice(String output) {
   if (!devices.any((d) => d.uma)) return null;
   final discrete = devices.where((d) => !d.uma);
   return discrete.isEmpty ? null : discrete.first.index;
+}
+
+
+int? _ffmpegDuration(String line) {
+  final m = RegExp(r'Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)').firstMatch(line);
+  if (m == null) return null;
+  return ((int.parse(m[1]!) * 3600 + int.parse(m[2]!) * 60 + double.parse(m[3]!)) * 1000)
+      .round();
+}
+
+int _ffmpegChannels(String layout) {
+  final l = layout.trim();
+  final n = RegExp(r'^(\d+) channels').firstMatch(l);
+  if (n != null) return int.parse(n[1]!);
+  if (l.startsWith('mono')) return 1;
+  if (l.startsWith('stereo')) return 2;
+  if (l.startsWith('quad')) return 4;
+  final m = RegExp(r'^(\d+)\.(\d+)').firstMatch(l);
+  return m == null ? 1 : int.parse(m[1]!) + int.parse(m[2]!);
+}
+
+/// Разбор вывода `ffmpeg -hide_banner -i <файл>`: длительность, тег
+/// encoder контейнера и звуковые дорожки с их тегами. null, если
+/// длительности в тексте нет (это не вывод ffmpeg про файл).
+MediaInfo? parseFfmpegProbe(String text) {
+  int? duration;
+  String? encoder;
+  final tracks = <AudioTrack>[];
+  // Чьи теги читаем сейчас: null до первого потока (контейнер), -1 чужой
+  // поток, иначе индекс в tracks.
+  int? owner;
+  var inMeta = false;
+  final stream = RegExp(r'^\s*Stream #\d+:\d+(?:\[[^\]]*\])?(?:\(([^)]*)\))?[^:]*: (\w+): (.*)$');
+  for (final line in text.split(RegExp(r'\r?\n'))) {
+    duration ??= _ffmpegDuration(line);
+    final s = stream.firstMatch(line);
+    if (s != null) {
+      inMeta = false;
+      if (s[2] == 'Audio') {
+        final parts = s[3]!.split(', ');
+        final codec = parts.first.split(' ').first;
+        final rate = parts
+            .map((p) => RegExp(r'^(\d+) Hz').firstMatch(p)?[1])
+            .whereType<String>()
+            .firstOrNull;
+        final layout = parts.length > 2 ? parts[2] : (parts.length > 1 ? parts[1] : '');
+        final lang = s[1];
+        tracks.add(
+          AudioTrack(
+            number: tracks.length + 1,
+            channels: _ffmpegChannels(layout),
+            sampleRate: int.tryParse(rate ?? '') ?? 0,
+            codec: codec,
+            language: lang == null || lang.isEmpty ? null : lang,
+          ),
+        );
+        owner = tracks.length - 1;
+      } else {
+        owner = -1;
+      }
+      continue;
+    }
+    if (RegExp(r'^\s*Metadata:\s*$').hasMatch(line)) {
+      inMeta = true;
+      continue;
+    }
+    final kv = RegExp(r'^\s{4,}(\w+)\s*:\s?(.*)$').firstMatch(line);
+    if (inMeta && kv != null) {
+      final key = kv[1]!, value = kv[2]!.trim();
+      if (owner == null && key == 'encoder') encoder = value;
+      if (owner != null && owner >= 0) {
+        final t = tracks[owner];
+        if (key == 'title' || key == 'handler_name') {
+          tracks[owner] = AudioTrack(
+            number: t.number,
+            channels: t.channels,
+            sampleRate: t.sampleRate,
+            codec: t.codec,
+            language: t.language,
+            title: key == 'title' ? value : t.title,
+            handler: key == 'handler_name' ? value : t.handler,
+          );
+        }
+      }
+    } else if (kv == null && !RegExp(r'^\s{4,}').hasMatch(line)) {
+      inMeta = false;
+    }
+  }
+  if (duration == null) return null;
+  return MediaInfo(durationMs: duration, tracks: tracks, encoder: encoder);
 }

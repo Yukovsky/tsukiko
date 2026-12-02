@@ -6,6 +6,7 @@ import 'dart:math';
 import '../../core/diarization/diarization_models.dart';
 import '../../core/settings.dart';
 import '../../core/text.dart';
+import '../../core/tracks.dart';
 import '../../core/transcript.dart';
 import '../../core/whisper.dart' show JobState;
 import '../../platform/os.dart';
@@ -307,10 +308,34 @@ class ApiServer {
       return _send(req, 400, {'error': '«diarize» — true или false'});
     }
 
+    final tracks = json['tracks'];
+    if (tracks != null && tracks is! Map) {
+      return _send(req, 400, {'error': '«tracks» — объект плана дорожек'});
+    }
+
+    String? warning;
     if (_job(path) == null) {
-      _bloc.add(FilesAdded([path]));
+      // Без окна выбора дорожек: как до их появления, либо по плану из запроса.
+      _bloc.add(FilesAdded([path], askTracks: false));
       if (await _until(() => _job(path), const Duration(seconds: 5)) == null) {
         return _send(req, 500, {'error': 'файл не встал в очередь'});
+      }
+      final info = await os.probeAudio(path);
+      final many = info != null && info.tracks.length > 1;
+      if (tracks is Map && many) {
+        _bloc.add(
+          TracksChosen(path, TrackPlan.fromJson(tracks.cast<String, Object?>())),
+        );
+        await _until(
+          () => _job(path)?.tracks?.plan,
+          const Duration(seconds: 5),
+        );
+      } else if (tracks is Map) {
+        warning = 'в файле нет нескольких дорожек, распознана первая';
+      } else if (many) {
+        warning =
+            'в файле ${info.tracks.length} звуковых дорожек, распознана только '
+            'первая; план дорожек передаётся полем «tracks»';
       }
     }
     if (diarize is bool) {
@@ -320,7 +345,7 @@ class ApiServer {
     if (started != null) return _send(req, started.$1, {'error': started.$2});
     final job = _job(path);
     if (job == null) return _send(req, 500, {'error': 'запись пропала из очереди'});
-    await _send(req, 200, job.report(formatById('txt')));
+    await _send(req, 200, job.report(formatById('txt'), warning: warning));
   }
 
   /// Тронуть очередь, если она стоит. Возвращает жалобу, если тронуться
@@ -411,9 +436,10 @@ extension on Job {
       done || state == JobState.failed || state == JobState.cancelled;
 
   /// Запись как её видит API.
-  Map<String, Object?> report(ExportFormat format) {
+  Map<String, Object?> report(ExportFormat format, {String? warning}) {
     final t = transcript;
     return {
+      'warning': ?warning,
       'id': path,
       'file': path,
       'name': name,
@@ -429,13 +455,16 @@ extension on Job {
         // Голоса — только если их больше одного: иначе ответ тот же, что
         // и без режима.
         if (t.hasSpeakers) ...{
-          'speakers': [for (final s in t.speakers) s.toJson()],
+          if (t.tracks.isNotEmpty)
+            'tracks': [for (final k in t.tracks) k.toJson()],
+          'speakers': [for (final s in t.displaySpeakers) s.toJson()],
           'fragments': [
             for (final s in t.segments)
               {
                 'from': s.from,
                 'to': s.to,
                 'text': s.text,
+                if (s.track != null) 'track': s.track,
                 'speaker': s.speaker,
                 'overlap': s.overlap,
               },

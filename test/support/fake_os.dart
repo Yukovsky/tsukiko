@@ -3,6 +3,11 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tsukiko/platform/os.dart';
 
+/// Подмена звуковых дорожек для тестов очереди. Пока null, зовётся
+/// настоящая граница (на macOS без помощника это null, как раньше).
+Future<MediaInfo?> Function(String src)? fakeProbe;
+Future<void> Function(String src, List<int> numbers, String dir)? fakeExport;
+
 /// Подменить папки приложения временными на время теста.
 ///
 /// Настройки, модели и pid-файл живут в настоящей папке пользователя,
@@ -14,6 +19,11 @@ import 'package:tsukiko/platform/os.dart';
 /// Пути после подмены берутся у самой `os`: `os.home`, `os.supportDir`,
 /// `os.modelsDir`.
 void useTempSupportDir([String prefix = 'tsukiko-test']) {
+  tearDown(() {
+    fakeProbe = null;
+    fakeExport = null;
+  });
+
   late Directory root;
   late Os real;
 
@@ -157,7 +167,8 @@ class _TempOs implements Os {
   Future<String> toWav(String src, String dst) => _real.toWav(src, dst);
 
   @override
-  Future<MediaInfo?> probeAudio(String src) => _real.probeAudio(src);
+  Future<MediaInfo?> probeAudio(String src) =>
+      fakeProbe != null ? fakeProbe!(src) : _real.probeAudio(src);
 
   @override
   Future<void> exportTracks(
@@ -165,7 +176,14 @@ class _TempOs implements Os {
     List<int> numbers,
     String dir, {
     void Function(double share)? onProgress,
-  }) => _real.exportTracks(src, numbers, dir, onProgress: onProgress);
+  }) async {
+    if (fakeExport != null) {
+      await fakeExport!(src, numbers, dir);
+      onProgress?.call(1);
+      return;
+    }
+    return _real.exportTracks(src, numbers, dir, onProgress: onProgress);
+  }
 
   @override
   Future<Process> playWav(String wav) => _real.playWav(wav);

@@ -166,6 +166,12 @@ class SegmentRowState extends State<SegmentRow>
     return widget.speakers.where((s) => s.id == id).firstOrNull;
   }
 
+  /// Кому можно отдать фрагмент: другим голосам той же дорожки.
+  List<SpeakerInfo> _others(SpeakerInfo speaker) => [
+    for (final o in widget.speakers)
+      if (o.id != speaker.id && voiceTrack(o.id) == voiceTrack(speaker.id)) o,
+  ];
+
   @override
   Widget build(BuildContext context) {
     final speaker = _speaker;
@@ -237,7 +243,9 @@ class SegmentRowState extends State<SegmentRow>
               // Переназначить фрагмент — меню из остальных голосов. Как и
               // копирование, проявляется под указателем: в покое строка
               // должна читаться текстом, а не панелью кнопок.
-              if (speaker != null && widget.onSpeakerChosen != null)
+              if (speaker != null &&
+                  widget.onSpeakerChosen != null &&
+                  _others(speaker).isNotEmpty)
                 SizedBox(
                   width: IconSize.toolbar + Gap.inner * 2,
                   height: IconSize.toolbar + Gap.inner,
@@ -251,8 +259,7 @@ class SegmentRowState extends State<SegmentRow>
                         child: MacosPulldownButton(
                           icon: CupertinoIcons.person_2,
                           items: [
-                            for (final other in widget.speakers)
-                              if (other.id != speaker.id)
+                            for (final other in _others(speaker))
                                 MacosPulldownMenuItem(
                                   title: Text(other.name),
                                   onTap: () =>

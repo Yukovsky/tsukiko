@@ -22,6 +22,7 @@ import '../../core/recognition.dart';
 import '../../core/settings.dart';
 import '../../core/text.dart';
 import '../../core/text_commands.dart';
+import '../../core/tracks.dart';
 import '../../core/transcript.dart';
 import '../../core/vocabulary.dart';
 import '../../core/whisper.dart';
@@ -51,6 +52,10 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
     : dictation = dictation ?? DictationRepository(bridge),
       super(_loaded()) {
     on<FilesAdded>(_onFilesAdded);
+    on<TracksChosen>(_onTracksChosen);
+    on<TracksDismissed>(_onTracksDismissed);
+    on<TracksPrepared>(_onTracksPrepared);
+    on<TrackRenamed>(_onTrackRenamed);
     on<TranscriptOpened>(_onTranscriptOpened);
     on<SourceOpened>(_onSourceOpened);
     on<SelectedRemoved>(_onSelectedRemoved);
@@ -155,6 +160,7 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
     _settingsSub = bridge.settingsReloaded.listen(
       (_) => add(const SettingsReloaded()),
     );
+    _cleanTrackDirs();
     _openConversationInbox();
     _loadTextCommands();
     _syncPolling();
@@ -240,6 +246,30 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
       final path = j['path'] as String;
       if (!File(path).existsSync()) return const [];
       final at = (j['resumeFrom'] as num).toInt();
+      // Дорожки: готовые части не сохраняются, считается с начала по тому
+      // же плану, окно заново не спрашивают.
+      final saved = j['tracks'] as Map?;
+      if (saved != null) {
+        final plan = TrackPlan.fromJson(
+          (saved['plan'] as Map).cast<String, Object?>(),
+        );
+        final info = MediaInfo.fromJson(
+          (saved['info'] as Map).cast<String, Object?>(),
+        );
+        return [
+          Job(
+            File(path),
+            state: JobState.paused,
+            tracks: TrackSetup(
+              info: info,
+              wavDir: _newTrackDir(),
+              analysis: const [],
+              suggested: plan,
+              plan: plan,
+            ),
+          ),
+        ];
+      }
       return [
         Job(
           File(path),
@@ -279,6 +309,11 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
           'path': job.path,
           'resumeFrom': job.resumeFrom,
           'progress': job.progress,
+          if (job.tracks?.plan != null)
+            'tracks': {
+              'plan': job.tracks!.plan!.toJson(),
+              'info': job.tracks!.info.toJson(),
+            },
           'segments': [
             for (final seg in job.live)
               [
@@ -488,6 +523,7 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
     var next = state;
     var added = 0, duplicates = 0, skipped = 0;
     Job? last;
+    final prepare = <(String, MediaInfo)>[];
 
     Future<void> take(Iterable<String> paths) async {
       for (final raw in paths) {
@@ -546,7 +582,14 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
         }
         try {
           final file = File(p);
-          last = Job(file);
+          // Файл с несколькими дорожками ждёт выбора человека; API
+          // идёт без окна (askTracks: false) и как раньше.
+          final info = e.askTracks && _containerExt.contains(_ext(p))
+              ? await os.probeAudio(p)
+              : null;
+          final multi = info != null && info.tracks.length > 1;
+          last = Job(file, tracks: multi ? _newTrackSetup(info) : null);
+          if (multi) prepare.add((p, info));
           Log.info('Queue', 'Job queued: $p');
           next = next.copyWith(
             jobs: [...next.jobs, last!],
@@ -583,6 +626,280 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
     if (last != null) next = _select(next, last!);
     emit(next);
     _persist();
+    for (final (path, info) in prepare) {
+      unawaited(_prepareTracks(path, info));
+    }
+  }
+
+  static const _containerExt = {
+    '.mp4', '.mov', '.m4v', '.mkv', '.webm', '.mka', '.avi', '.ts', '.mts',
+    '.m2ts', '.wmv', '.3gp',
+  };
+
+  /// Папка под WAV дорожек одного файла.
+  static String _newTrackDir() =>
+      Directory.systemTemp.createTempSync('tsukiko-tracks-').path;
+
+  /// Забытые папки с дорожками (приложение закрыли посреди работы).
+  /// Свежие не трогаем: ими может пользоваться соседний процесс.
+  static void _cleanTrackDirs() {
+    try {
+      final old = DateTime.now().subtract(const Duration(hours: 2));
+      for (final d in Directory.systemTemp.listSync().whereType<Directory>()) {
+        if (os.basename(d.path).startsWith('tsukiko-tracks-') &&
+            d.statSync().modified.isBefore(old)) {
+          d.deleteSync(recursive: true);
+        }
+      }
+    } catch (_) {}
+  }
+
+  TrackSetup _newTrackSetup(MediaInfo info) {
+    final remembered = (Settings.load()['trackSchemes'] as Map?)?[info.schemeKey];
+    return TrackSetup(
+      info: info,
+      wavDir: _newTrackDir(),
+      analysis: List.filled(info.tracks.length, null),
+      suggested: suggestPlan(
+        info,
+        const [],
+        remembered: remembered is Map
+            ? TrackPlan.fromJson(remembered.cast<String, Object?>())
+            : null,
+      ),
+    );
+  }
+
+  void _dropTrackDir(Job job) {
+    final dir = job.tracks?.wavDir;
+    if (dir == null) return;
+    try {
+      Directory(dir).deleteSync(recursive: true);
+    } catch (_) {}
+  }
+
+  /// Выложить все дорожки во временную папку и посчитать тишину и
+  /// огибающую; ход и итог приходят событиями [TracksPrepared].
+  Future<void> _prepareTracks(String path, MediaInfo info) async {
+    void send(TrackSetup Function(TrackSetup) change) {
+      if (isClosed) return;
+      final setup = _find(Job(File(path)))?.tracks;
+      if (setup != null) add(TracksPrepared(path, change(setup)));
+    }
+
+    try {
+      final setup = _find(Job(File(path)))?.tracks;
+      if (setup == null) return;
+      var shown = -1;
+      await os.exportTracks(
+        path,
+        [for (final t in info.tracks) t.number],
+        setup.wavDir,
+        onProgress: (share) {
+          final pct = (share * 90).round();
+          if (pct == shown) return;
+          shown = pct;
+          send((s) => s.copyWith(progress: pct / 100));
+        },
+      );
+      final analysis = await Future.wait([
+        for (final t in info.tracks) analyzeWav(setup.wavFor(t.number)),
+      ]);
+      send((s) {
+        final remembered = s.suggested.remember;
+        return s.copyWith(
+          analysis: analysis,
+          progress: 1,
+          // Сохранённая схема важнее тишины; иначе умолчания пересчитываются.
+          suggested: remembered ? s.suggested : suggestPlan(info, analysis),
+        );
+      });
+    } catch (err) {
+      Log.warn('Queue', 'Tracks of "$path" not prepared: $err');
+      send((s) => s.copyWith(error: '$err'));
+    }
+  }
+
+  void _onTracksPrepared(TracksPrepared e, Emitter<QueueState> emit) {
+    final job = _find(Job(File(e.path)));
+    if (job == null || job.tracks == null) return;
+    if (e.setup.error != null) {
+      _dropTrackDir(job);
+      emit(
+        _replace(
+          state,
+          job,
+          job.copyWith(clearTracks: true, clearDetail: true),
+        ).copyWith(status: currentL10n().statusTracksUnreadable(job.name)),
+      );
+      return;
+    }
+    final setup = e.setup.copyWith(plan: job.tracks!.plan);
+    final preparing = setup.analyzing;
+    final now = job.copyWith(
+      tracks: setup,
+      detail: preparing
+          ? currentL10n().jobDetailTracksPreparing((setup.progress * 100).round())
+          : null,
+      clearDetail: !preparing,
+    );
+    emit(_replace(state, job, now));
+  }
+
+  Future<void> _onTracksChosen(
+    TracksChosen e,
+    Emitter<QueueState> emit,
+  ) async {
+    var job = _find(Job(File(normalizePath(e.path))));
+    if (job == null) return;
+    var setup = job.tracks;
+    if (setup == null) {
+      // API: окна не было, дорожки узнаём здесь.
+      final info = await os.probeAudio(job.path);
+      if (info == null || info.tracks.length < 2) return;
+      job = _find(job) ?? job;
+      setup = TrackSetup(
+        info: info,
+        wavDir: _newTrackDir(),
+        analysis: const [],
+        suggested: e.plan,
+      );
+    }
+    final l10n = currentL10n();
+    final plan = e.plan.copyWith(
+      tracks: [
+        for (final c in e.plan.tracks)
+          c.name.trim().isEmpty
+              ? c.copyWith(name: l10n.trackDefaultName(c.number))
+              : c.copyWith(name: c.name.trim()),
+      ],
+    );
+    final schemes = {
+      ...((Settings.load()['trackSchemes'] as Map?)?.cast<String, Object?>() ??
+          const <String, Object?>{}),
+    };
+    if (plan.remember) {
+      schemes[setup.info.schemeKey] = plan.toJson();
+    } else {
+      schemes.remove(setup.info.schemeKey);
+    }
+    await Settings.save({'trackSchemes': schemes});
+    job = _find(job) ?? job;
+    emit(
+      _replace(
+        state,
+        job,
+        job.copyWith(tracks: setup.copyWith(plan: plan)),
+      ).copyWith(status: l10n.statusFileAdded),
+    );
+  }
+
+  void _onTracksDismissed(TracksDismissed e, Emitter<QueueState> emit) {
+    final job = _find(Job(File(normalizePath(e.path))));
+    if (job == null) return;
+    _dropTrackDir(job);
+    final jobs = state.jobs.where((j) => j.path != job.path).toList();
+    final selected = state.selected.where((j) => j.path != job.path).toSet();
+    final lead = state.lead?.path == job.path
+        ? (jobs.isEmpty ? null : jobs.last)
+        : state.lead;
+    emit(
+      state.copyWith(
+        jobs: jobs,
+        selected: selected.isEmpty && lead != null ? {lead} : selected,
+        lead: lead,
+        clearLead: lead == null,
+      ),
+    );
+    _persist();
+  }
+
+  Future<void> _onTrackRenamed(
+    TrackRenamed e,
+    Emitter<QueueState> emit,
+  ) async {
+    final job = _find(e.job);
+    final t = job?.transcript;
+    if (job == null || t == null) return;
+    final name = e.name.trim().isEmpty
+        ? currentL10n().trackDefaultName(e.number)
+        : e.name.trim();
+    await _changeSpeakers(
+      job,
+      t.copyWith(
+        tracks: [
+          for (final k in t.tracks)
+            k.number == e.number ? TranscriptTrack(k.number, name) : k,
+        ],
+        speakers: [
+          for (final v in t.speakers)
+            v.id == 't${e.number}' ? v.copyWith(name: name) : v,
+        ],
+      ),
+      emit,
+      currentL10n().statusSpeakerRenamed(name),
+    );
+  }
+
+  Future<bool> _failIfSilent(
+    Job it,
+    String wav,
+    Emitter<QueueState> emit,
+  ) async {
+    // Пустая запись — это не «плохой файл», а ничего: заголовок
+    // и нулевой кусок данных. Движок на таком говорит «failed to read
+    // the frames of the audio data» и валит следом полтора экрана про
+    // тензоры и Metal, по которым не понять ни что случилось, ни что
+    // делать. Случилось же ровно одно, и сказать это надо словами.
+    if (wavHasAudio(wav)) return false;
+    emit(
+      _replace(
+        state,
+        it,
+        it.copyWith(
+          state: JobState.failed,
+          detail: currentL10n().jobDetailSilent,
+          error: currentL10n().errorSilentRecording,
+        ),
+      ).copyWith(status: currentL10n().statusRecognitionFailed(it.name)),
+    );
+    return true;
+  }
+
+  /// Дорожки, чьих WAV нет (после перезапуска, «распознать заново»,
+  /// запрос через API), выкладываются одним проходом по файлу.
+  Future<Job> _exportMissingTracks(
+    Job it,
+    TrackSetup setup,
+    TrackPlan plan,
+    Emitter<QueueState> emit,
+  ) async {
+    final missing = [
+      for (final c in plan.enabled)
+        if (!File(setup.wavFor(c.number)).existsSync()) c.number,
+    ];
+    if (missing.isEmpty) return it;
+    Directory(setup.wavDir).createSync(recursive: true);
+    var shown = -1;
+    await os.exportTracks(
+      it.path,
+      missing,
+      setup.wavDir,
+      onProgress: (share) {
+        final pct = (share * 100).round();
+        if (pct == shown) return;
+        shown = pct;
+        final now = _find(it) ?? it;
+        emit(
+          _replace(
+            state,
+            now,
+            now.copyWith(detail: currentL10n().jobDetailTracksPreparing(pct)),
+          ),
+        );
+      },
+    );
+    return _find(it) ?? it;
   }
 
   Future<void> _onTranscriptOpened(
@@ -686,6 +1003,7 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
   void _onSelectedRemoved(SelectedRemoved e, Emitter<QueueState> emit) {
     final doomed = state.targets.where((j) => !j.active).toSet();
     if (doomed.isEmpty) return;
+    doomed.forEach(_dropTrackDir);
     final at = state.jobs.indexOf(doomed.first);
     final jobs = state.jobs.where((j) => !doomed.contains(j)).toList();
     final selected = state.selected.where((j) => !doomed.contains(j)).toSet();
@@ -978,7 +1296,10 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
       while (!_stopRequested) {
         Job? next;
         for (final job in state.jobs) {
-          if (!job.done && !job.imported && !attempted.contains(job.path)) {
+          if (!job.done &&
+              !job.imported &&
+              !(job.tracks?.pending ?? false) &&
+              !attempted.contains(job.path)) {
             next = job;
             break;
           }
@@ -1017,6 +1338,202 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
     try {
       dir.deleteSync(recursive: true);
     } catch (_) {}
+  }
+
+  /// Что осталось от [_recognizeWav] кроме самой расшифровки: пометка
+  /// и жалоба разметки голосов, и «очередь надо остановить целиком».
+  String _recognizedNote = '';
+  String? _recognizedProblem;
+  bool _queueStopped = false;
+
+  /// Подпись «Дорожка i из k: имя», пока считается дорожка; null у
+  /// обычной записи. Нужна, чтобы подпись не затирал ход движка.
+  String? _trackDetail;
+
+  /// Доля общего хода, которую занимает текущий проход: у дорожки
+  /// `[i/k, (i+1)/k]`, у обычной записи всё.
+  double _passBase = 0, _passSpan = 1;
+
+  /// Середина распознавания: от готового WAV до расшифровки (с голосами,
+  /// если включены). null: запись уже помечена неудачей или отменой, а
+  /// [_queueStopped] говорит, продолжать ли очередь.
+  Future<Transcript?> _recognizeWav(
+    Job it,
+    String wav,
+    RunOptions opts,
+    String base,
+    Emitter<QueueState> emit,
+  ) async {
+    final job = it;
+    final jsonFile = File('$base.json');
+    _recognizedNote = '';
+    _recognizedProblem = null;
+    _queueStopped = false;
+    try {
+      // Путь, который до движка не доедет, виден заранее — и сказать
+      // об этом надо заранее же. Сам движок скажет только «failed to
+      // open», а по этой строке не догадаться ни что дело в пути, ни что
+      // с ним делать.
+      final stuck = [
+        opts.model,
+        wav,
+        base,
+        if (opts.vad) opts.vadModel,
+      ].where(pathBeyondEngine).toSet();
+      if (stuck.isNotEmpty) {
+        _rememberEngineLine(currentL10n().enginePathNotAscii(stuck.join('\n')));
+      }
+
+      // Подготовка звука занимает секунды — за это время сосед мог начать
+      // распознавать заново. Проверяем ещё раз вплотную к запуску.
+      if (!await _yieldToDictation(it, emit)) {
+        _queueStopped = true;
+        return null;
+      }
+      it = _find(it) ?? it;
+
+      final engine = engineForModel(opts.model);
+      if (findRecognitionEngine(engine) == null) {
+        final name = engineTechnicalName(engine);
+        emit(
+          _replace(
+            state,
+            it,
+            it.copyWith(
+              state: JobState.failed,
+              detail: currentL10n().jobDetailEngineMissing(name),
+            ),
+          ).copyWith(status: currentL10n().statusRecognitionFailed(it.name)),
+        );
+        return null;
+      }
+
+      // Whisper продолжает с последней готовой миллисекунды. NeMo выдаёт
+      // результат одним JSON в конце, поэтому после вытеснения диктовкой
+      // безопасно начинает файл заново и ничего не дублирует.
+      var code = 0;
+      while (true) {
+        it = _find(it) ?? it;
+        it = _trackDetail == null
+              ? it.copyWith(state: JobState.transcribing, clearDetail: true)
+              : it.copyWith(state: JobState.transcribing, detail: _trackDetail);
+        emit(_replace(state, job, it).copyWith(status: it.name));
+
+        final args = engine == RecognitionEngine.whisperCpp
+            ? buildArgs(opts, wav, base, from: it.resumeFrom)
+            : buildNemoArgs(opts, wav, jsonFile.path);
+        Log.info(
+          'Queue',
+          'Transcribing started: engine=${engineTechnicalName(engine)}, '
+              'model=${opts.model}, threads=${opts.threads}, args=${args.join(" ")}',
+        );
+        code = await _runRecognizer(it, engine, args);
+        it = _find(it) ?? it;
+        if (!_pausing || _stopRequested) break;
+
+        it = _pause(it, emit);
+        // Своя пауза ждёт человека, а вытеснение диктовкой кончается само.
+        if (_pauseWanted) {
+          _queueStopped = true;
+          return null;
+        }
+        if (!await _yieldToDictation(it, emit)) {
+        _queueStopped = true;
+        return null;
+      }
+        _dictationTookOver = false;
+        // Диктовка кончилась, работа пошла — окошку о ней больше незачем
+        // висеть, даже если его не закрыли.
+        emit(state.copyWith(clearAsk: true));
+        it = _find(it) ?? it;
+      }
+
+      if (_stopRequested) {
+        emit(_replace(state, it, it.copyWith(state: JobState.cancelled)));
+        _queueStopped = true;
+        return null;
+      }
+      if (code != 0 || !jsonFile.existsSync()) {
+        Log.error(
+          'Queue',
+          'Job failed: ${it.name}, exitCode=$code'
+              '${_engineErrorText.isNotEmpty ? ', error: $_engineErrorText' : ''}',
+        );
+        // Со словами движка, а не без них: «не справился с этим файлом»
+        // не говорит человеку ничего, а строка от whisper — «failed to
+        // load model», «unsupported sample rate» — говорит всё.
+        emit(
+          _replace(
+            state,
+            it,
+            it.copyWith(
+              state: JobState.failed,
+              detail: _lastEngineError.isEmpty
+                  ? currentL10n().jobDetailEngineFailed(
+                      engineTechnicalName(engine),
+                    )
+                  : '${currentL10n().jobDetailEngineFailed(engineTechnicalName(engine))} · $_lastEngineError',
+              // В подпись влезает начало одной строки, и выделить её
+              // оттуда нельзя. Целиком вывод живёт здесь — его показывают
+              // подсказкой и отдают в буфер обмена одним пунктом меню.
+              error: _engineErrorText.isEmpty ? null : _engineErrorText,
+            ),
+          ).copyWith(status: currentL10n().statusRecognitionFailed(it.name)),
+        );
+        return null;
+      }
+
+      final recognized = await jsonFile.readAsString();
+      final earlier = engine == RecognitionEngine.whisperCpp && it.resumeFrom > 0
+          ? it.live.where((seg) => seg.from < it.resumeFrom).toList()
+          : const <Segment>[];
+
+      /// Текст из ответа движка. С разметкой голосов [turns] — тот же
+      /// разбор, только фрагменты режутся на смене говорящего; без неё —
+      /// ровно прежний.
+      Transcript build([List<SpeakerTurn> turns = const []]) {
+        var t = engine == RecognitionEngine.whisperCpp
+            ? parseWhisperJson(recognized, turns: turns, finish: false)
+            : parseNemoJson(recognized, turns: turns, finish: false);
+        if (_commandsEnabled) {
+          t = t.copyWith(segments: [
+            for (final segment in t.segments) _applyCommands(segment),
+          ]);
+        }
+        // Заход после паузы знает только свою половину записи. Начало
+        // осталось в том, что уже показали на экране, — оттуда и берём.
+        // Слов с таймкодами у него нет: время внутри фрагментов
+        // раскладывается по доле символов.
+        if (earlier.isNotEmpty) {
+          t = t.copyWith(segments: [
+            if (turns.isEmpty)
+              ...earlier
+            else
+              ...splitAllBySpeakers([for (final seg in earlier) (seg, const [])], turns),
+            ...t.segments,
+          ]);
+        }
+        return t;
+      }
+
+      var t = build();
+      var note = '';
+      String? problem;
+      if (opts.diarize) {
+        final voiced = await _diarizeStep(it, opts, wav, t, emit, build);
+        t = voiced.transcript;
+        note = voiced.note;
+        problem = voiced.problem;
+        it = _find(it) ?? it;
+      }
+      _recognizedNote = note;
+      _recognizedProblem = problem;
+      return t;
+    } finally {
+      try {
+        if (jsonFile.existsSync()) jsonFile.deleteSync();
+      } catch (_) {}
+    }
   }
 
   /// Одна запись от начала до конца. false — очередь надо остановить
@@ -1064,7 +1581,6 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
     );
 
     final base = os.join(_tmp!.path, '${_runSeq++}');
-    final jsonFile = File('$base.json');
     // Чистим на запись, а не на попытку: попыток у одной записи бывает
     // несколько (упавшую сборку вычёркиваем и берём следующую, начатое
     // досчитываем с места остановки), и сказанное первой из них — самое
@@ -1072,173 +1588,72 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
     _engineLog.clear();
     var audioPrepared = false;
     try {
-      final wav = await os.toWav(it.path, '$base.wav');
-      audioPrepared = true;
-
-      // Пустая запись — это не «плохой файл», а ничего: заголовок
-      // и нулевой кусок данных. Движок на таком говорит «failed to read
-      // the frames of the audio data» и валит следом полтора экрана про
-      // тензоры и Metal, по которым не понять ни что случилось, ни что
-      // делать. Случилось же ровно одно, и сказать это надо словами.
-      if (!wavHasAudio(wav)) {
-        emit(
-          _replace(
-            state,
-            it,
-            it.copyWith(
-              state: JobState.failed,
-              detail: currentL10n().jobDetailSilent,
-              error: currentL10n().errorSilentRecording,
-            ),
-          ).copyWith(status: currentL10n().statusRecognitionFailed(it.name)),
-        );
-        return true;
-      }
-
-      // Путь, который до движка не доедет, виден заранее — и сказать
-      // об этом надо заранее же. Сам движок скажет только «failed to
-      // open», а по этой строке не догадаться ни что дело в пути, ни что
-      // с ним делать.
-      final stuck = [
-        opts.model,
-        wav,
-        base,
-        if (opts.vad) opts.vadModel,
-      ].where(pathBeyondEngine).toSet();
-      if (stuck.isNotEmpty) {
-        _rememberEngineLine(currentL10n().enginePathNotAscii(stuck.join('\n')));
-      }
-
-      // Подготовка звука занимает секунды — за это время сосед мог начать
-      // распознавать заново. Проверяем ещё раз вплотную к запуску.
-      if (!await _yieldToDictation(it, emit)) return false;
-      it = _find(it) ?? it;
-
-      final engine = engineForModel(opts.model);
-      if (findRecognitionEngine(engine) == null) {
-        final name = engineTechnicalName(engine);
-        emit(
-          _replace(
-            state,
-            it,
-            it.copyWith(
-              state: JobState.failed,
-              detail: currentL10n().jobDetailEngineMissing(name),
-            ),
-          ).copyWith(status: currentL10n().statusRecognitionFailed(it.name)),
-        );
-        return true;
-      }
-
-      // Whisper продолжает с последней готовой миллисекунды. NeMo выдаёт
-      // результат одним JSON в конце, поэтому после вытеснения диктовкой
-      // безопасно начинает файл заново и ничего не дублирует.
-      var code = 0;
-      while (true) {
-        it = _find(it) ?? it;
-        it = it.copyWith(state: JobState.transcribing, clearDetail: true);
-        emit(_replace(state, job, it).copyWith(status: it.name));
-
-        final args = engine == RecognitionEngine.whisperCpp
-            ? buildArgs(opts, wav, base, from: it.resumeFrom)
-            : buildNemoArgs(opts, wav, jsonFile.path);
-        Log.info(
-          'Queue',
-          'Transcribing started: engine=${engineTechnicalName(engine)}, '
-              'model=${opts.model}, threads=${opts.threads}, args=${args.join(" ")}',
-        );
-        code = await _runRecognizer(it, engine, args);
-        it = _find(it) ?? it;
-        if (!_pausing || _stopRequested) break;
-
-        it = _pause(it, emit);
-        // Своя пауза ждёт человека, а вытеснение диктовкой кончается само.
-        if (_pauseWanted) return false;
-        if (!await _yieldToDictation(it, emit)) return false;
-        _dictationTookOver = false;
-        // Диктовка кончилась, работа пошла — окошку о ней больше незачем
-        // висеть, даже если его не закрыли.
-        emit(state.copyWith(clearAsk: true));
-        it = _find(it) ?? it;
-      }
-
-      if (_stopRequested) {
-        emit(_replace(state, it, it.copyWith(state: JobState.cancelled)));
-        return false;
-      }
-      if (code != 0 || !jsonFile.existsSync()) {
-        Log.error(
-          'Queue',
-          'Job failed: ${it.name}, exitCode=$code'
-              '${_engineErrorText.isNotEmpty ? ', error: $_engineErrorText' : ''}',
-        );
-        // Со словами движка, а не без них: «не справился с этим файлом»
-        // не говорит человеку ничего, а строка от whisper — «failed to
-        // load model», «unsupported sample rate» — говорит всё.
-        emit(
-          _replace(
-            state,
-            it,
-            it.copyWith(
-              state: JobState.failed,
-              detail: _lastEngineError.isEmpty
-                  ? currentL10n().jobDetailEngineFailed(
-                      engineTechnicalName(engine),
-                    )
-                  : '${currentL10n().jobDetailEngineFailed(engineTechnicalName(engine))} · $_lastEngineError',
-              // В подпись влезает начало одной строки, и выделить её
-              // оттуда нельзя. Целиком вывод живёт здесь — его показывают
-              // подсказкой и отдают в буфер обмена одним пунктом меню.
-              error: _engineErrorText.isEmpty ? null : _engineErrorText,
-            ),
-          ).copyWith(status: currentL10n().statusRecognitionFailed(it.name)),
-        );
-        return true;
-      }
-
-      final recognized = await jsonFile.readAsString();
-      final earlier = engine == RecognitionEngine.whisperCpp && it.resumeFrom > 0
-          ? it.live.where((seg) => seg.from < it.resumeFrom).toList()
-          : const <Segment>[];
-
-      /// Текст из ответа движка. С разметкой голосов [turns] — тот же
-      /// разбор, только фрагменты режутся на смене говорящего; без неё —
-      /// ровно прежний.
-      Transcript build([List<SpeakerTurn> turns = const []]) {
-        var t = engine == RecognitionEngine.whisperCpp
-            ? parseWhisperJson(recognized, turns: turns, finish: false)
-            : parseNemoJson(recognized, turns: turns, finish: false);
-        if (_commandsEnabled) {
-          t = t.copyWith(segments: [
-            for (final segment in t.segments) _applyCommands(segment),
-          ]);
-        }
-        // Заход после паузы знает только свою половину записи. Начало
-        // осталось в том, что уже показали на экране, — оттуда и берём.
-        // Слов с таймкодами у него нет: время внутри фрагментов
-        // раскладывается по доле символов.
-        if (earlier.isNotEmpty) {
-          t = t.copyWith(segments: [
-            if (turns.isEmpty)
-              ...earlier
-            else
-              ...splitAllBySpeakers([for (final seg in earlier) (seg, const [])], turns),
-            ...t.segments,
-          ]);
-        }
-        return t;
-      }
-
-      var t = build();
+      final setup = it.tracks;
+      final plan = setup?.plan;
+      Transcript? recognized;
       var note = '';
       String? problem;
-      if (opts.diarize) {
-        final voiced = await _diarizeStep(it, opts, wav, t, emit, build);
-        t = voiced.transcript;
-        note = voiced.note;
-        problem = voiced.problem;
-        it = _find(it) ?? it;
+      if (setup == null || plan == null) {
+        final wav = await os.toWav(it.path, '$base.wav');
+        audioPrepared = true;
+        if (await _failIfSilent(it, wav, emit)) return true;
+        recognized = await _recognizeWav(it, wav, opts, base, emit);
+      } else {
+        it = await _exportMissingTracks(it, setup, plan, emit);
+        audioPrepared = true;
+        if (plan.mode == TrackMode.mix) {
+          final wav = '$base.wav';
+          await mixWavs([for (final c in plan.enabled) setup.wavFor(c.number)], wav);
+          if (await _failIfSilent(it, wav, emit)) return true;
+          recognized = await _recognizeWav(it, wav, opts, base, emit);
+        } else {
+          final enabled = plan.enabled;
+          final parts = [...it.trackParts];
+          for (var i = parts.length; i < enabled.length; i++) {
+            final c = enabled[i];
+            _passBase = i / enabled.length;
+            _passSpan = 1 / enabled.length;
+            _trackDetail = currentL10n().jobDetailTrackOf(
+              i + 1,
+              enabled.length,
+              c.name,
+            );
+            it = _find(it) ?? it;
+            it = it.copyWith(detail: _trackDetail);
+            emit(_replace(state, job, it));
+            final wav = setup.wavFor(c.number);
+            final part = wavHasAudio(wav)
+                ? await _recognizeWav(
+                    it,
+                    wav,
+                    opts.copyWith(diarize: c.diarize),
+                    '$base-$i',
+                    emit,
+                  )
+                : const Transcript('?', []);
+            if (part == null) return !_queueStopped;
+            if (_recognizedNote.isNotEmpty) note = _recognizedNote;
+            problem ??= _recognizedProblem;
+            parts.add(part);
+            it = _find(it) ?? it;
+            // Следующая дорожка начинается с нуля: что накопилось в live,
+            // принадлежало этой.
+            it = it.copyWith(trackParts: parts, live: const [], resumeFrom: 0);
+            emit(_replace(state, job, it));
+          }
+          recognized = mergeTracks([
+            for (var i = 0; i < enabled.length; i++)
+              (track: enabled[i], part: parts[i]),
+          ]);
+        }
       }
+      if (recognized == null) return !_queueStopped;
+      var t = recognized;
+      if (setup == null || plan?.mode == TrackMode.mix) {
+        note = _recognizedNote;
+        problem = _recognizedProblem;
+      }
+      it = _find(it) ?? it;
       final beside = state.saveNextToSource
           ? await _saveBesideSource(it, t)
           : (path: null, problem: null);
@@ -1258,6 +1673,7 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
           it,
           it.copyWith(
             transcript: t,
+            trackParts: const [],
             progress: 1,
             state: JobState.done,
             error: problem,
@@ -1273,6 +1689,7 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
           ),
         ).copyWith(status: beside.problem ?? placed ?? state.status),
       );
+      _dropTrackDir(it);
       return true;
     } catch (err, st) {
       // Битый JSON от whisper, файл исчез из-под рук, кончилось место.
@@ -1296,6 +1713,9 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
       );
       return true;
     } finally {
+      _trackDetail = null;
+      _passBase = 0;
+      _passSpan = 1;
       for (final ext in const ['.wav', '.json']) {
         try {
           final f = File('$base$ext');
@@ -1589,7 +2009,7 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
         'Queue',
         'Progress for ${job.name}: ${(e.progress! * 100).toStringAsFixed(1)}%',
       );
-      return emit(_replace(state, job, job.copyWith(progress: e.progress)));
+      return emit(_replace(state, job, job.copyWith(progress: _passBase + e.progress! * _passSpan)));
     }
     if (e.language != null) {
       Log.info('Queue', 'Detected language for ${job.name}: ${e.language}');
@@ -1812,7 +2232,13 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
   ) async {
     final job = _find(e.job);
     final t = job?.transcript;
-    if (job == null || t == null || job.imported || state.running) return;
+    if (job == null ||
+        t == null ||
+        t.tracks.length > 1 ||
+        job.imported ||
+        state.running) {
+      return;
+    }
     emit(state.copyWith(running: true));
     _stopRequested = false;
     _pauseWanted = false;
@@ -1921,6 +2347,13 @@ class QueueBloc extends Bloc<QueueEvent, QueueState> {
     final job = _find(e.job);
     final t = job?.transcript;
     if (job == null || t == null) return;
+    final track = RegExp(r'^t(\d+)$').firstMatch(e.speaker);
+    if (t.tracks.isNotEmpty && track != null) {
+      return _onTrackRenamed(
+        TrackRenamed(e.job, int.parse(track[1]!), e.name),
+        emit,
+      );
+    }
     final l10n = currentL10n();
     final name = e.name.trim();
     final speakers = [

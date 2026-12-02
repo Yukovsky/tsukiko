@@ -46,6 +46,8 @@ import 'widgets/queue_row.dart';
 import 'widgets/scope_banner.dart';
 import 'widgets/segment_row.dart';
 import 'widgets/speakers.dart';
+import 'widgets/tracks_dialog.dart';
+import 'widgets/tracks_section.dart';
 import 'windows_menu_sheet.dart';
 import 'windows_pane_layout.dart';
 import '../../core/labels.dart';
@@ -227,6 +229,24 @@ class _HomeViewState extends State<_HomeView> with WidgetsBindingObserver {
   /// отпасть сам: диктовка кончилась, расшифровка пошла дальше — а окно
   /// про вытеснение висит поверх идущей работы, пока его не закроют руками.
   BuildContext? _askCtx;
+
+  /// Для какой записи уже открыто окно выбора дорожек.
+  String? _tracksShown;
+
+  /// Дорожки, чьи реплики спрятаны глазом в разделе «Дорожки», и запись,
+  /// к которой это относится. Только экран: смена записи всё сбрасывает.
+  Set<int> _hiddenTracks = const {};
+  String? _hiddenFor;
+
+  Set<int> _hiddenOf(Job job) =>
+      _hiddenFor == job.path ? _hiddenTracks : const {};
+
+  void _toggleTrack(Job job, int number) => setState(() {
+    final now = {..._hiddenOf(job)};
+    if (!now.remove(number)) now.add(number);
+    _hiddenTracks = now;
+    _hiddenFor = job.path;
+  });
 
   void _showAsk(Ask ask) {
     showMacosAlertDialog<void>(
@@ -892,8 +912,19 @@ class _HomeViewState extends State<_HomeView> with WidgetsBindingObserver {
     return BlocConsumer<QueueBloc, QueueState>(
       listenWhen: (was, now) =>
           was.ask != now.ask ||
+          was.trackPrompt?.path != now.trackPrompt?.path ||
           (was.lead?.live.length ?? 0) != (now.lead?.live.length ?? 0),
       listener: (context, s) {
+        // Окна выбора дорожек идут по одному, в порядке очереди: следующее
+        // открывается, когда очередь перестала ждать предыдущее.
+        if (s.trackPrompt case final job?) {
+          if (job.path != _tracksShown) {
+            _tracksShown = job.path;
+            showTracksDialog(context, job);
+          }
+        } else {
+          _tracksShown = null;
+        }
         // Новый фрагмент — держимся хвоста, пока человек сам не отлистал.
         if ((s.lead?.live.length ?? 0) > 0) _followTail();
         final ask = s.ask;
@@ -1546,18 +1577,19 @@ class _HomeViewState extends State<_HomeView> with WidgetsBindingObserver {
   /// `toLowerCase` по каждому фрагменту. Ответ меняется, только когда
   /// меняется запрос или сама расшифровка, — по ним и сверяемся.
   List<Segment>? _filtered;
-  ({Job? job, String query, int count})? _filterFor;
+  ({Job? job, String query, int count, String hidden})? _filterFor;
 
   List<Segment> _visibleSegments(Job job) {
     final all = job.segments;
     final q = _query.trim().toLowerCase();
-    if (q.isEmpty) return all;
+    final hidden = _hiddenOf(job);
+    if (q.isEmpty && hidden.isEmpty) return all;
 
-    final key = (job: job, query: q, count: all.length);
+    final key = (job: job, query: q, count: all.length, hidden: hidden.join(','));
     final cached = _filtered;
     if (cached != null && _filterFor == key) return cached;
 
-    final hits = all.where((s) => s.text.toLowerCase().contains(q)).toList();
+    final hits = visibleSegments(all, query: q, hidden: hidden);
     _filterFor = key;
     return _filtered = hits;
   }
@@ -1644,7 +1676,8 @@ class _HomeViewState extends State<_HomeView> with WidgetsBindingObserver {
             onCopied: () => _send(StatusReported(l10n.statusSegmentCopied)),
             onReplacementUndo: (index) =>
                 _send(CommandReplacementUndone(job, segments[i], index)),
-            speakers: job.transcript?.speakers ?? const [],
+            // Подписи дорожек уже составные: «Discord · S1».
+            speakers: job.transcript?.displaySpeakers ?? const [],
             onSpeakerChosen: job.transcript == null
                 ? null
                 : (speaker) =>
@@ -1876,6 +1909,13 @@ class _HomeViewState extends State<_HomeView> with WidgetsBindingObserver {
           ),
           Hint(l10n.hintEngineError),
         ],
+        if (s.lead?.transcript case final t? when t.tracks.length > 1)
+          TracksSection(
+            transcript: t,
+            hidden: _hiddenOf(s.lead!),
+            onRename: (n, name) => _send(TrackRenamed(s.lead!, n, name)),
+            onToggleHidden: (n) => _toggleTrack(s.lead!, n),
+          ),
         SectionTitle(l10n.sectionTranscriptionModel),
         ModelField(
           installed: s.models,
@@ -1987,7 +2027,9 @@ class _HomeViewState extends State<_HomeView> with WidgetsBindingObserver {
               s.running ||
                   s.lead == null ||
                   s.lead!.imported ||
-                  s.lead!.transcript == null
+                  s.lead!.transcript == null ||
+                  // Голоса многодорожечной записи задаются в окне выбора.
+                  s.lead!.transcript!.tracks.length > 1
               ? null
               : () => _send(DiarizationRequested(s.lead!)),
         ),

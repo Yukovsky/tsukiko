@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'os.dart';
@@ -198,10 +200,34 @@ class MacOs implements Os {
 
   // ── звук ──────────────────────────────────────────────────────────────────
 
-  /// Штатный afconvert, ffmpeg не нужен. whisper-cli сам читает только
-  /// wav/mp3/ogg-vorbis/flac и падает на opus, поэтому перекладываем всегда.
+  /// Помощник `tsukiko-media` (macos/Media): AVFoundation умеет выбрать
+  /// дорожку, afconvert нет. Нет помощника: null, и работаем по-старому.
+  String? get _mediaHelper {
+    final env = Platform.environment['TSUKIKO_MEDIA'];
+    for (final p in [
+      if (env != null && env.isNotEmpty) env,
+      join(engineDir, 'tsukiko-media'),
+      findExecutable('tsukiko-media'),
+    ]) {
+      if (p != null && File(p).existsSync()) return p;
+    }
+    return null;
+  }
+
   @override
-  Future<MediaInfo?> probeAudio(String src) async => null;
+  Future<MediaInfo?> probeAudio(String src) async {
+    final helper = _mediaHelper;
+    if (helper == null) return null;
+    try {
+      final r = await Process.run(helper, ['probe', src]);
+      if (r.exitCode != 0) return null;
+      return MediaInfo.fromJson(
+        (jsonDecode('${r.stdout}') as Map).cast<String, Object?>(),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
 
   @override
   Future<void> exportTracks(
@@ -209,11 +235,37 @@ class MacOs implements Os {
     List<int> numbers,
     String dir, {
     void Function(double share)? onProgress,
-  }) => throw UnsupportedError('exportTracks');
+  }) async {
+    final helper = _mediaHelper;
+    if (helper == null) throw StateError('tsukiko-media не найден');
+    final proc = await Process.start(helper, [
+      'export',
+      src,
+      dir,
+      numbers.join(','),
+    ]);
+    unawaited(proc.stdout.drain<void>());
+    final log = StringBuffer();
+    await for (final line
+        in proc.stderr.transform(utf8.decoder).transform(const LineSplitter())) {
+      final p = RegExp(r'^progress=([\d.]+)').firstMatch(line);
+      if (p != null) {
+        onProgress?.call((double.tryParse(p[1]!) ?? 0).clamp(0.0, 1.0));
+      } else {
+        log.writeln(line);
+      }
+    }
+    final code = await proc.exitCode;
+    if (code != 0) {
+      throw StateError('tsukiko-media не выложил дорожки ($code): ${log.toString().trim()}');
+    }
+  }
 
   @override
-  Future<Process> playWav(String wav) => throw UnsupportedError('playWav');
+  Future<Process> playWav(String wav) => Process.start('/usr/bin/afplay', [wav]);
 
+  /// Штатный afconvert, ffmpeg не нужен. whisper-cli сам читает только
+  /// wav/mp3/ogg-vorbis/flac и падает на opus, поэтому перекладываем всегда.
   @override
   Future<String> toWav(String src, String dst) async {
     try {

@@ -4,6 +4,7 @@ import 'dart:io';
 import '../core/library.dart';
 import '../core/recognition.dart';
 import '../core/text_commands.dart';
+import '../core/tracks.dart';
 import '../core/transcript.dart';
 import '../core/vocabulary.dart';
 import '../core/whisper.dart';
@@ -61,6 +62,13 @@ tsukiko-transcribe — расшифровка аудио на месте, без
   --speakers                             подписать, кто говорит, до восьми
                                          голосов (нужно запущенное приложение
                                          с API)
+  --tracks <list|mix|выбор>              дорожки файла (запись OBS и подобные):
+                                         list — показать и выйти; mix — смешать
+                                         все в одну; 1:Юко,2:Discord — по
+                                         дорожкам с именами, +speakers после
+                                         имени разделяет голоса дорожки
+                                         (нужно приложение с API). Без ключа
+                                         распознаётся первая дорожка
   --json                                 ответ целиком в JSON, а не голым текстом
   --quiet                                не писать ход работы в stderr
   --status                               что установлено и готово ли к работе
@@ -79,6 +87,8 @@ class Args {
 
   /// «Несколько голосов». Сколько их, модель решает сама.
   bool speakers = false;
+  /// Значение `--tracks` как есть; разбор — [parseTracksSpec].
+  String? tracks;
   bool json = false, quiet = false, status = false, help = false;
   String? problem;
 }
@@ -108,6 +118,8 @@ Args parseArgs(List<String> argv) {
         } else if (i + 1 < argv.length && int.tryParse(argv[i + 1]) != null) {
           a.problem ??= '--speakers без числа: голоса модель находит сама';
         }
+      case '--tracks':
+        a.tracks = next();
       case '--json':
         a.json = true;
       case '--quiet':
@@ -134,6 +146,76 @@ Args parseArgs(List<String> argv) {
     a.problem ??= 'нет формата «${a.format}»';
   }
   return a;
+}
+
+/// Разбор значения `--tracks`: `mix` или `1:Юко,2:Discord+speakers`.
+/// Дорожки вне списка отключены. Ошибка: [FormatException] с причиной.
+TrackPlan parseTracksSpec(String spec, MediaInfo info) {
+  final numbers = [for (final t in info.tracks) t.number];
+  if (spec.trim() == 'mix') {
+    return TrackPlan(
+      mode: TrackMode.mix,
+      tracks: [for (final n in numbers) TrackChoice(number: n)],
+    );
+  }
+  final chosen = <int, TrackChoice>{};
+  for (final raw in spec.split(',')) {
+    var item = raw.trim();
+    if (item.isEmpty) {
+      throw const FormatException('пустой элемент в --tracks');
+    }
+    final diarize = item.endsWith('+speakers');
+    if (diarize) item = item.substring(0, item.length - '+speakers'.length);
+    final colon = item.indexOf(':');
+    final number = int.tryParse(colon < 0 ? item : item.substring(0, colon));
+    if (number == null) {
+      throw FormatException('в --tracks «$raw» не начинается с номера дорожки');
+    }
+    if (!numbers.contains(number)) {
+      throw FormatException(
+        'в файле нет дорожки $number (есть: ${numbers.join(', ')})',
+      );
+    }
+    if (chosen.containsKey(number)) {
+      throw FormatException('дорожка $number названа в --tracks дважды');
+    }
+    chosen[number] = TrackChoice(
+      number: number,
+      name: colon < 0 ? '' : item.substring(colon + 1).trim(),
+      diarize: diarize,
+    );
+  }
+  return TrackPlan(
+    tracks: [
+      for (final n in numbers)
+        chosen[n] ?? TrackChoice(number: n, enabled: false),
+    ],
+  );
+}
+
+/// Подпись «в файле 3 звуковые дорожки, распознана только первая».
+String tracksWarning(int count) {
+  final few = count % 10 >= 2 && count % 10 <= 4 && (count % 100 < 12 || count % 100 > 14);
+  return 'в файле $count ${few ? 'звуковые дорожки' : 'звуковых дорожек'}, '
+      'распознана только первая; список: --tracks list';
+}
+
+/// Дорожки файла для `--tracks list`.
+String describeTracks(MediaInfo info, {bool json = false, String file = ''}) {
+  if (json) {
+    return const JsonEncoder.withIndent('  ').convert({
+      'file': file,
+      'durationMs': info.durationMs,
+      'tracks': [for (final t in info.tracks) t.toJson()],
+    });
+  }
+  return [
+    for (final t in info.tracks)
+      '${t.number}  ${t.title ?? t.handler ?? 'Дорожка ${t.number}'}  '
+          '(${t.channels == 1 ? 'моно' : t.channels == 2 ? 'стерео' : '${t.channels} кан.'}'
+          '${t.codec.isEmpty ? '' : ', ${t.codec}'}'
+          '${t.sampleRate > 0 ? ', ${t.sampleRate} Гц' : ''})',
+  ].join('\n');
 }
 
 /// Настройки приложения. Читаем напрямую, а не через `core/settings.dart`:
@@ -282,7 +364,7 @@ Future<String?> _liveApi(Map<String, dynamic> s, int port) async {
 /// человек видит запись в списке — а не гадает, откуда взялся текст.
 Future<({String text, List<Object?> speakers})?> _viaApp(
     String key, int port, String file, String format,
-    void Function(String) say, {bool speakers = false}) async {
+    void Function(String) say, {bool speakers = false, TrackPlan? plan}) async {
   final client = HttpClient();
   try {
     Future<Map<String, Object?>> call(String method, String path,
@@ -301,6 +383,7 @@ Future<({String text, List<Object?> speakers})?> _viaApp(
     await call('POST', '/transcribe', {
       'file': file,
       if (speakers) 'diarize': true,
+      if (plan != null) 'tracks': plan.toJson(),
     });
     final id = Uri.encodeQueryComponent(file);
     while (true) {
@@ -326,7 +409,7 @@ Future<({String text, List<Object?> speakers})?> _viaApp(
 
 /// Расшифровать самим. [say] — куда рассказывать о ходе работы.
 Future<Transcript> transcribeHere(
-    String file, RunOptions o, void Function(String) say) async {
+    String file, RunOptions o, void Function(String) say, {String? wav}) async {
   final engine = engineForModel(o.model);
   final exe = runnableEngine(findRecognitionEngine(engine), recognizerExeName);
   if (exe == null) {
@@ -337,7 +420,8 @@ Future<Transcript> transcribeHere(
   final base = os.join(tmp.path, 'run');
   try {
     await waitForFreeModel(say);
-    final wav = await os.toWav(file, '$base.wav');
+    // [wav] — уже готовая дорожка: перекладывать звук незачем.
+    final wavPath = wav ?? await os.toWav(file, '$base.wav');
     // Подготовка звука занимает секунды — за это время диктовка могла
     // начаться. Спрашиваем ещё раз вплотную к запуску.
     await waitForFreeModel(say);
@@ -348,8 +432,8 @@ Future<Transcript> transcribeHere(
     var from = 0;
     while (true) {
       final args = engine == RecognitionEngine.whisperCpp
-          ? buildArgs(o, wav, base, from: from)
-          : buildNemoArgs(o, wav, '$base.json');
+          ? buildArgs(o, wavPath, base, from: from)
+          : buildNemoArgs(o, wavPath, '$base.json');
       final proc = await Process.start(
         exe,
         args,
@@ -472,6 +556,28 @@ Future<int> run(List<String> argv) async {
   final format = formatById(a.format);
 
   try {
+    final info = await os.probeAudio(path);
+    if (a.tracks == 'list') {
+      if (info == null) throw Exception('не удалось прочитать дорожки файла');
+      stdout.writeln(describeTracks(info, json: a.json, file: path));
+      return 0;
+    }
+    TrackPlan? plan;
+    String? warning;
+    final many = info != null && info.tracks.length > 1;
+    if (a.tracks != null && many) {
+      try {
+        plan = parseTracksSpec(a.tracks!, info);
+      } on FormatException catch (e) {
+        throw Exception(e.message);
+      }
+    } else if (a.tracks != null) {
+      warning = 'в файле нет нескольких дорожек, ключ --tracks не нужен';
+    } else if (many) {
+      warning = tracksWarning(info.tracks.length);
+    }
+    if (warning != null) stderr.writeln('tsukiko-transcribe: $warning');
+
     final s = readSettings();
     final port = (s['apiPort'] as int?) ?? 8756;
     final key = await _liveApi(s, port);
@@ -483,16 +589,24 @@ Future<int> run(List<String> argv) async {
           'для --speakers нужно запущенное приложение tsukiko с включённым '
           'местным API (Настройки → Приложение)');
     }
+    if (plan != null && plan.enabled.any((c) => c.diarize) && key == null) {
+      throw Exception(
+          '+speakers в --tracks требует запущенного приложения tsukiko с '
+          'включённым местным API (Настройки → Приложение)');
+    }
     final via = key != null
-        ? await _viaApp(key, port, path, format.id, say, speakers: a.speakers)
+        ? await _viaApp(key, port, path, format.id, say,
+            speakers: a.speakers, plan: plan)
         : null;
     final text = via?.text ??
-        renderAs(format, await _own(path, a, say), name: os.basename(path));
+        renderAs(format, await _own(path, a, say, plan: plan),
+            name: os.basename(path));
     stdout.write(a.json
         ? const JsonEncoder.withIndent('  ').convert({
             'file': path,
             'format': format.id,
             'text': text,
+            'warning': ?warning,
             if (via != null && via.speakers.isNotEmpty) 'speakers': via.speakers,
           })
         : text);
@@ -508,7 +622,8 @@ Future<int> run(List<String> argv) async {
   }
 }
 
-Future<Transcript> _own(String path, Args a, void Function(String) say) async {
+Future<Transcript> _own(String path, Args a, void Function(String) say,
+    {TrackPlan? plan}) async {
   final s = readSettings();
   final vocab = loadAndMigrateVocabulary(s);
   final vocabEnabled = (s['vocabularyTranscriberEnabled'] as bool?) ??
@@ -529,9 +644,46 @@ Future<Transcript> _own(String path, Args a, void Function(String) say) async {
           : 9999,
     ));
   }
-  var t = await transcribeHere(path, o, say);
+  var t = plan == null
+      ? await transcribeHere(path, o, say)
+      : await _ownTracks(path, plan, o, say);
   if (vocabEnabled && vocab.isNotEmpty) {
     t = t.applyVocabulary(vocab);
   }
   return t;
+}
+
+/// По дорожкам или смесью: все нужные дорожки выкладываются за один проход
+/// по файлу, дальше каждая (или смесь) идёт через [transcribeHere].
+Future<Transcript> _ownTracks(
+    String path, TrackPlan plan, RunOptions o, void Function(String) say) async {
+  final tmp = await Directory.systemTemp.createTemp('tsukiko-tracks-');
+  try {
+    final enabled = [
+      for (final c in plan.enabled)
+        c.copyWith(name: c.name.isEmpty ? 'Дорожка ${c.number}' : c.name),
+    ];
+    say('готовлю дорожки…');
+    await os.exportTracks(path, [for (final c in enabled) c.number], tmp.path,
+        onProgress: (p) => say('дорожки: ${(p * 100).round()}%'));
+    String wavOf(TrackChoice c) => os.join(tmp.path, 'track${c.number}.wav');
+    if (plan.mode == TrackMode.mix) {
+      final mixed = os.join(tmp.path, 'mix.wav');
+      await mixWavs([for (final c in enabled) wavOf(c)], mixed);
+      return transcribeHere(path, o, say, wav: mixed);
+    }
+    final parts = <({TrackChoice track, Transcript part})>[];
+    for (var i = 0; i < enabled.length; i++) {
+      say('дорожка ${i + 1} из ${enabled.length}: ${enabled[i].name}');
+      parts.add((
+        track: enabled[i],
+        part: await transcribeHere(path, o, say, wav: wavOf(enabled[i])),
+      ));
+    }
+    return mergeTracks(parts);
+  } finally {
+    try {
+      tmp.deleteSync(recursive: true);
+    } catch (_) {}
+  }
 }

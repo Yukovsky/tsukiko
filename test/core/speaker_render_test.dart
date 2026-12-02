@@ -144,4 +144,50 @@ void main() {
       expect(back.speakers, isEmpty);
     });
   });
+
+  group('дорожки', () {
+    const t = Transcript(
+      'ru',
+      [
+        Segment(0, 1000, 'раз', track: 1, speaker: 't1'),
+        Segment(1000, 2000, 'два', track: 2, speaker: 't2:S1'),
+      ],
+      speakers: [
+        SpeakerInfo(id: 't1', name: 'Юко'),
+        SpeakerInfo(id: 't2:S1', name: 'Голос 1', colorIndex: 1),
+        SpeakerInfo(id: 't2:S2', name: 'Голос 2', colorIndex: 1),
+      ],
+      tracks: [TranscriptTrack(1, 'Юко'), TranscriptTrack(2, 'Discord')],
+    );
+
+    test('метки во всех форматах', () {
+      expect(renderAs(formatPlainText, t), 'Юко: раз\n\nDiscord · Голос 1: два');
+      expect(renderAs(formatTimedText, t), contains('Discord · Голос 1: два'));
+      expect(renderAs(formatSrt, t), contains('Юко: раз'));
+      expect(renderAs(formatVtt, t), contains('<v Discord · Голос 1>два</v>'));
+      expect(renderAs(formatMarkdown, t), contains('Discord · Голос 1'));
+    });
+
+    test('JSON несёт tracks, track и label и читается обратно', () {
+      final json = renderAs(formatJson, t);
+      expect(json, contains('"label": "Discord · Голос 1"'));
+      final back = parseTranscriptJson(json);
+      expect(back.segments.map((s) => s.track), [1, 2]);
+      expect(back.tracks.map((k) => k.name), ['Юко', 'Discord']);
+      expect(back.speakers.first.id, 't1');
+    });
+
+    test('старый файл без дорожек читается как раньше', () {
+      final back = parseTranscriptJson(renderAs(formatJson, _voiced));
+      expect(back.tracks, isEmpty);
+      expect(back.segments.every((s) => s.track == null), isTrue);
+      expect(back.displaySpeakers.map((v) => v.name), ['Иван', 'Мария']);
+      expect(renderAs(formatJson, _voiced), isNot(contains('label')));
+    });
+
+    test('переименование дорожки меняет подпись', () {
+      final r = t.copyWith(tracks: [TranscriptTrack(1, 'Я'), t.tracks[1]]);
+      expect(renderAs(formatPlainText, r), startsWith('Я: раз'));
+    });
+  });
 }

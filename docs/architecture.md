@@ -198,6 +198,16 @@ with voices on. See [`own-voice.md`](own-voice.md).
 
 ---
 
+## Multi-track files
+
+Recordings from OBS carry several audio streams (microphone, Discord, game). Spec: [`multitrack-spec.md`](multitrack-spec.md).
+
+- **Platform.** `Os.probeAudio`, `Os.exportTracks`, `Os.playWav`. macOS shells out to `tsukiko-media` (`macos/Media/tsukiko_media.swift`, built in `tool/sign.sh` into `Contents/Helpers`, AVFoundation), because `afconvert` cannot pick a track and the CLI cannot see the MethodChannel. Windows uses the bundled ffmpeg (`parseFfmpegProbe`, one command with several outputs).
+- **Core (no Flutter).** `core/tracks.dart`: `TrackPlan`/`TrackSetup`, `suggestPlan`, WAV analysis, mixing and slicing in chunks (`RandomAccessFile`, `Isolate.run`), `mergeTracks`. `Transcript.tracks` and `Segment.track` are serialised in our JSON; old files read as before.
+- **Queue.** `FilesAdded` probes containers; with 2+ tracks the job waits for `TracksChosen` (`QueueState.trackPrompt`). Tracks are exported to `tsukiko-tracks-*` in the temp dir, `_recognizeWav` runs once per enabled track (or once on the mix), `mergeTracks` joins the parts. The API and the CLI take the plan as `tracks` / `--tracks`.
+
+---
+
 ## Memory and Model Lifecycle
 
 Model weights (`1.5 GB+`) represent the heaviest resource in memory. Tsukiko employs three rules to minimize memory consumption:

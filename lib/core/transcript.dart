@@ -1039,7 +1039,8 @@ String renderJson(Transcript t) {
           'text': s.text,
           if (s.track != null) 'track': s.track,
           if (voices) 'speaker': s.speaker,
-          if (voices && labels.containsKey(s.speaker)) 'label': labels[s.speaker],
+          if (voices && t.tracks.isNotEmpty && labels.containsKey(s.speaker))
+            'label': labels[s.speaker],
           if (voices) 'overlap': s.overlap,
         },
     ],

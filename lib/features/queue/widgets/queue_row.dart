@@ -6,6 +6,7 @@ import '../../../design/design.dart';
 import '../../../l10n/gen/app_localizations.dart';
 import '../job.dart';
 import '../../../core/labels.dart';
+import 'tracks_dialog.dart' show TrackBadge;
 
 /// Строка очереди и значок её состояния.
 class QueueRow extends StatefulWidget {
@@ -111,16 +112,31 @@ class QueueRowState extends State<QueueRow> {
                 // Полный текст ошибки — под курсором; прочитать его
                 // целиком и скопировать можно в инспекторе и в меню
                 // правого щелчка.
-                child: _maybeTooltip(
-                  job.error,
-                  Text(
-                    job.detail ?? job.state.label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Type.caption.copyWith(
-                      color: fg?.withValues(alpha: 0.75) ?? Surface.secondaryText(context),
+                child: Row(
+                  children: [
+                    Flexible(
+                      child: _maybeTooltip(
+                        job.error,
+                        Text(
+                          job.detail ?? job.state.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Type.caption.copyWith(
+                            color: fg?.withValues(alpha: 0.75) ?? Surface.secondaryText(context),
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
+                    // Многодорожечный файл: сколько дорожек пойдёт в работу
+                    // (или сколько их в файле, пока выбор не сделан).
+                    if (trackCount(job) case final n?) ...[
+                      const SizedBox(width: Gap.inner),
+                      TrackBadge(
+                        AppLocalizations.of(context).tracksBadge(n),
+                        color: fg,
+                      ),
+                    ],
+                  ],
                 ),
               ),
               // Прогресс живёт рядом со своим файлом, а не в общей строке снизу.
@@ -158,6 +174,15 @@ class QueueRowState extends State<QueueRow> {
       ),
     );
   }
+}
+
+/// Сколько дорожек показать у записи: включённые, пока выбора нет все,
+/// у открытой расшифровки её дорожки. null: обычная запись.
+int? trackCount(Job job) {
+  final t = job.tracks;
+  if (t != null) return t.plan?.enabled.length ?? t.info.tracks.length;
+  final n = job.transcript?.tracks.length ?? 0;
+  return n > 1 ? n : null;
 }
 
 /// Подсказка при наведении — только когда есть что подсказать.

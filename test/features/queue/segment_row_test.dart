@@ -122,4 +122,41 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Иван'), findsNothing);
   });
+
+  testWidgets('метка дорожки составная, голос отдаётся только своей дорожке', (
+    tester,
+  ) async {
+    const t = Transcript(
+      'ru',
+      [Segment(0, 1000, 'да', speaker: 't2:S2', track: 2)],
+      speakers: [
+        SpeakerInfo(id: 't1', name: 'Юко', colorIndex: 0),
+        SpeakerInfo(id: 't2:S1', name: 'S1', colorIndex: 1),
+        SpeakerInfo(id: 't2:S2', name: 'S2', colorIndex: 1),
+      ],
+      tracks: [TranscriptTrack(1, 'Юко'), TranscriptTrack(2, 'Discord')],
+    );
+    await tester.pumpWidget(
+      app(
+        SegmentRow(
+          segment: t.segments.single,
+          showTimestamp: false,
+          onCopied: () {},
+          onReplacementUndo: (_) {},
+          speakers: t.displaySpeakers,
+          onSpeakerChosen: (_) {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Discord · S2'), findsOneWidget);
+
+    final menu = tester.widget<MacosPulldownButton>(
+      find.byType(MacosPulldownButton),
+    );
+    expect(
+      [for (final i in menu.items!) ((i as MacosPulldownMenuItem).title as Text).data],
+      ['Discord · S1'],
+    );
+  });
 }

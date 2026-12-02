@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tsukiko/cli/transcribe.dart';
+import 'package:tsukiko/core/tracks.dart';
 import 'package:tsukiko/platform/os.dart';
 
 import '../support/fake_os.dart';
@@ -26,6 +27,7 @@ void main() {
     final pure = [
       'lib/core/whisper.dart',
       'lib/core/transcript.dart',
+      'lib/core/tracks.dart',
       'lib/core/speakers.dart',
       'lib/core/diarization/wav_samples.dart',
       'lib/core/library.dart',
@@ -144,6 +146,52 @@ void main() {
     expect(s['modelExists'], isFalse);
     expect(s['appApi'], isFalse);
   });
+  group('--tracks', () {
+    final info = MediaInfo(
+      durationMs: 1000,
+      tracks: [for (var i = 1; i <= 3; i++) AudioTrack(number: i, channels: 2)],
+    );
+
+    test('ключ попадает в разбор командной строки', () {
+      expect(parseArgs(['--tracks', 'list', 'a.mp4']).tracks, 'list');
+      expect(parseArgs(['--tracks']).problem, contains('нет значения'));
+    });
+
+    test('mix: все дорожки смешиваются', () {
+      final p = parseTracksSpec('mix', info);
+      expect(p.mode, TrackMode.mix);
+      expect(p.enabled.length, 3);
+    });
+
+    test('выбор с именами и +speakers, остальные отключены', () {
+      final p = parseTracksSpec('1:Юко,2:Discord+speakers', info);
+      expect(p.mode, TrackMode.separate);
+      expect(p.tracks.map((c) => (c.number, c.name, c.enabled, c.diarize)), [
+        (1, 'Юко', true, false),
+        (2, 'Discord', true, true),
+        (3, '', false, false),
+      ]);
+      expect(parseTracksSpec('3', info).enabled.single.number, 3);
+    });
+
+    test('ошибки: номер вне списка, пустой элемент, дубль, не число', () {
+      for (final bad in ['4:X', '1:A,,2:B', '1,1', 'x:y', '']) {
+        expect(() => parseTracksSpec(bad, info), throwsFormatException, reason: bad);
+      }
+    });
+
+    test('подпись предупреждения склоняется', () {
+      expect(tracksWarning(3), startsWith('в файле 3 звуковые дорожки'));
+      expect(tracksWarning(5), contains('5 звуковых дорожек'));
+      expect(tracksWarning(3), contains('--tracks list'));
+    });
+
+    test('list: человекочитаемо и JSON', () {
+      expect(describeTracks(info), contains('1  Дорожка 1  (стерео'));
+      expect(describeTracks(info, json: true, file: 'a.mp4'), contains('"tracks"'));
+    });
+  });
+
 }
 
 String _json(String s) => '"${s.replaceAll(r'\', r'\\').replaceAll('"', r'\"')}"';

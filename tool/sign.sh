@@ -152,6 +152,17 @@ chmod +x "$APP/Contents/Helpers/tsukiko-transcribe" \
   "$APP/Contents/Helpers/tsukiko-transcribe-arm64" \
   "$APP/Contents/Helpers/tsukiko-transcribe-x64"
 
+# Звуковые дорожки файла: AVFoundation вызывается из маленькой программы,
+# потому что отдельная tsukiko-transcribe не видит каналов приложения.
+# Исходник не входит в цель Runner, universal собирается двумя срезами.
+swiftc -O -target arm64-apple-macos13 macos/Media/tsukiko_media.swift \
+  -o "$CLI_WORK/tsukiko-media-arm64"
+swiftc -O -target x86_64-apple-macos13 macos/Media/tsukiko_media.swift \
+  -o "$CLI_WORK/tsukiko-media-x64"
+lipo -create "$CLI_WORK/tsukiko-media-arm64" "$CLI_WORK/tsukiko-media-x64" \
+  -output "$APP/Contents/Helpers/tsukiko-media"
+chmod +x "$APP/Contents/Helpers/tsukiko-media"
+
 # Метка времени от службы Apple, а не `--timestamp=none`.
 #
 # Без неё подпись действительна ровно столько, сколько действителен

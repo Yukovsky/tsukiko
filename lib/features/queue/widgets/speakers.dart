@@ -28,6 +28,11 @@ const _palette = [
 
 Color speakerColor(int index) => _palette[index % _palette.length];
 
+/// Дорожка голоса: `t2` у `t2` и `t2:S1`, пусто у записи без дорожек.
+/// Голоса разных дорожек не сливаются и не меняются местами.
+String voiceTrack(String id) =>
+    RegExp(r'^t\d+(?=:|$)').firstMatch(id)?.group(0) ?? '';
+
 /// Метка голоса над фрагментом: цветная точка, имя и, если реплика
 /// началась поверх чужой, знак ⇄.
 class SpeakerLabel extends StatelessWidget {
@@ -104,9 +109,17 @@ class SpeakersSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
-    final voices = transcript?.hasSpeakers ?? false
-        ? transcript!.speakers
-        : const <SpeakerInfo>[];
+    final t = transcript;
+    final voices = t == null || !t.hasSpeakers
+        ? const <SpeakerInfo>[]
+        : t.tracks.isEmpty
+        ? t.speakers
+        // Сами дорожки (`t2`) переименовывают в «Дорожках»; здесь только
+        // голоса внутри них, с составными подписями.
+        : [
+            for (final v in t.displaySpeakers)
+              if (v.id.contains(':')) v,
+          ];
     // Пока модель голосов едет, режим и разметку не трогают: выключить
     // посреди загрузки можно её же кнопкой «Отменить».
     return ListenableBuilder(
@@ -142,7 +155,11 @@ class SpeakersSection extends StatelessWidget {
           for (final v in voices)
             _VoiceRow(
               voice: v,
-              others: voices.where((o) => o.id != v.id).toList(),
+              others: voices
+                  .where(
+                    (o) => o.id != v.id && voiceTrack(o.id) == voiceTrack(v.id),
+                  )
+                  .toList(),
               onRename: () => _rename(context, v),
               onMerge: (into) => onMerge(v.id, into),
             ),
@@ -166,7 +183,10 @@ class SpeakersSection extends StatelessWidget {
   Future<void> _rename(BuildContext context, SpeakerInfo voice) async {
     final name = await showMacosAlertDialog<String>(
       context: context,
-      builder: (dialogContext) => _RenameDialog(initial: voice.name),
+      // Подпись «Discord · S1» составная; правится только имя голоса.
+      builder: (dialogContext) => _RenameDialog(
+        initial: transcript?.speakerName(voice.id) ?? voice.name,
+      ),
     );
     if (name != null) onRename(voice.id, name);
   }
