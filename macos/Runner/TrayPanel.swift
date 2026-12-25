@@ -12,6 +12,7 @@ private final class TrayPanel: NSPanel {
   // Безрамочное окно по умолчанию не становится ключевым, и в нём
   // не работали бы ни щелчки, ни ввод.
   override var canBecomeKey: Bool { true }
+  override var canBecomeMain: Bool { false }
 }
 
 final class PanelController: NSObject, NSWindowDelegate {
@@ -282,8 +283,12 @@ final class PanelController: NSObject, NSWindowDelegate {
       content.layoutSubtreeIfNeeded()
     }
     panel.alphaValue = 0
-    panel.makeKeyAndOrderFront(nil)
-    NSApp.activate(ignoringOtherApps: true)
+    // Не вызываем NSApp.activate: активация приложения при открытом главном окне
+    // на рабочем столе заставляет macOS переключить Space из полноэкранного приложения
+    // или игры. Non-activating NSPanel с .canJoinAllSpaces и .fullScreenAuxiliary
+    // поднимается прямо поверх текущего полноэкранного экрана.
+    panel.orderFrontRegardless()
+    panel.makeKey()
     installDismissMonitors()
     NSAnimationContext.runAnimationGroup { context in
       context.duration = 0.16

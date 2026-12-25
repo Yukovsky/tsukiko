@@ -15,15 +15,31 @@ final class HUDModel: ObservableObject {
   @Published var enter = false
   /// Курсор был не в поле: пока идёт расшифровка, просим его туда поставить.
   @Published var fieldHint = false
+  @Published var target: Int?
+  @Published var field = "unknown"
+  var onRetarget: (Int) -> Void = { _ in }
   @Published var editing = false
   @Published var scale: Double = 1
   @Published var mode: IndicatorStyle = .panel
+  @Published var streaming = false
+  @Published var streamingOverlay = false
+  @Published var streamingPaused = false
+  @Published var streamingText = ""
+  var showsStreamingCard: Bool {
+    !editing && state == .recording && streaming &&
+      (streamingOverlay || streamingPaused || !streamingText.isEmpty)
+  }
   var queueCount: Int {
     let outstanding = max(0, pending) + (processing ? 1 : 0)
     if editing { return max(2, outstanding) }
     return max(0, outstanding - (state == .recording ? 0 : 1))
   }
-  var size: NSSize { mode == .timer ? NSSize(width: 92, height: 34) : NSSize(width: queueCount > 0 ? 420 : 372, height: 52) }
+  var size: NSSize {
+    if showsStreamingCard { return NSSize(width: 464, height: 176) }
+    if mode == .timer { return NSSize(width: state == .transcribing && target != nil ? 122 : 92, height: 34) }
+    let base: CGFloat = state == .transcribing && target != nil ? 460 : 372
+    return NSSize(width: base + (queueCount > 0 ? 48 : 0), height: 52)
+  }
   @Published var elapsed: TimeInterval = 0
   /// Микрофон уже отдаёт звук. Пока нет, панель говорит «включаю», а не «записываю».
   @Published var live = true
@@ -39,6 +55,7 @@ final class HUDModel: ObservableObject {
   var onAbort: () -> Void = {}
   var onClearQueue: () -> Void = {}
   var onRecord: () -> Void = {}
+  var onCopy: () -> Void = {}
   func label(_ key: String, _ fallback: String) -> String { labels[key] ?? fallback }
   var warming: Bool { !editing && state == .recording && !live }
   func push(level: Double) { levels.removeFirst(); levels.append(level) }
@@ -46,6 +63,8 @@ final class HUDModel: ObservableObject {
 
 struct HUDView: View {
   @ObservedObject var model: HUDModel
+  @State private var pulse = false
+  @State private var copiedFlash = false
   private var preview: Bool { model.editing && model.state != .recording }
   private var displayState: HUDState { model.editing ? .recording : model.state }
   private var count: Int { model.queueCount }
@@ -56,7 +75,16 @@ struct HUDView: View {
   private var levels: [Double] {
     preview ? (0..<22).map { Double(($0 * 7) % 13 + 2) / 16 } : model.levels
   }
+  private var warmAccent: Color { Color(red: 0.96, green: 0.72, blue: 0.40) }
   private func action(_ callback: () -> Void) { if !model.editing { callback() } }
+  private func triggerCopy() {
+    guard !model.streamingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    action(model.onCopy)
+    withAnimation(.spring(response: 0.25, dampingFraction: 0.78)) { copiedFlash = true }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+      withAnimation(.easeOut(duration: 0.25)) { copiedFlash = false }
+    }
+  }
   /// «⏎»: после вставки уйдёт Enter.
   private var enterMark: some View {
     Image(systemName: "return").font(.system(size: 10, weight: .bold)).foregroundColor(.accentColor)
@@ -81,7 +109,146 @@ struct HUDView: View {
   }
   var body: some View {
     Group {
-      if model.mode == .timer {
+      if model.showsStreamingCard {
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        VStack(alignment: .leading, spacing: 8) {
+          // Верхняя полоса — перетаскиваемая (не мешает прокрутке текста ниже).
+          HStack(spacing: 8) {
+            ZStack {
+              if !reduceMotion {
+                Circle()
+                  .fill((model.streamingPaused ? Color.orange : warmAccent).opacity(pulse ? 0.36 : 0.08))
+                  .frame(width: 14, height: 14)
+                  .scaleEffect(pulse ? 1.15 : 0.75)
+              }
+              Circle()
+                .fill(model.streamingPaused ? Color.orange : warmAccent)
+                .frame(width: 7, height: 7)
+            }
+            .frame(width: 14, height: 14)
+            .onAppear {
+              guard !reduceMotion else { return }
+              withAnimation(.easeInOut(duration: 0.95).repeatForever(autoreverses: true)) {
+                pulse = true
+              }
+            }
+            .onDisappear { pulse = false }
+
+            Text(model.streamingPaused
+              ? "Окно переключено · буфер"
+              : (model.streamingOverlay ? "Потоковая подложка" : "Потоковая диктовка"))
+              .font(.system(size: 11.5, weight: .semibold))
+              .foregroundColor(model.streamingPaused ? .orange : warmAccent)
+              .lineLimit(1)
+
+            Meter(levels: Array(levels.suffix(12)), reduceMotion: reduceMotion)
+              .frame(width: 48, height: 14)
+              .opacity(model.warming ? 0.35 : 0.9)
+
+            Spacer(minLength: 4)
+
+            if model.enter { enterMark }
+            Text(time)
+              .font(.system(size: 11, weight: .medium).monospacedDigit())
+              .foregroundColor(.secondary)
+          }
+          .padding(.horizontal, 2)
+          .contentShape(Rectangle())
+          .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .global)
+            .onChanged { model.onMove($0.translation, false) }
+            .onEnded { model.onMove($0.translation, true) })
+
+          // Нативный прокручиваемый контейнер текста: трекпад и колесо мыши
+          // работают плавно даже в неактивирующей панели.
+          StreamingTextScrollView(
+            text: model.streamingText,
+            placeholder: "Говорите — текст появится здесь в реальном времени…",
+            showCaret: !model.streamingPaused
+          )
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .padding(.horizontal, 10)
+          .padding(.vertical, 6)
+          .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+              .fill(Color.primary.opacity(0.055))
+              .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                  .strokeBorder(
+                    (model.streamingPaused ? Color.orange : warmAccent).opacity(0.22),
+                    lineWidth: 0.8
+                  )
+              )
+          )
+
+          // Нижняя панель действий: Копировать, Сюда (при паузе), Отменить, Готово.
+          HStack(spacing: 6) {
+            Button(action: triggerCopy) {
+              HStack(spacing: 4) {
+                Image(systemName: copiedFlash ? "checkmark" : "doc.on.doc")
+                  .font(.system(size: 10.5, weight: .semibold))
+                Text(copiedFlash ? "Скопировано" : "Копировать")
+                  .font(.system(size: 11.5, weight: .medium))
+              }
+              .fixedSize()
+              .padding(.horizontal, 9)
+              .padding(.vertical, 5)
+              .foregroundColor(copiedFlash ? .green : .primary)
+              .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                  .fill(copiedFlash ? Color.green.opacity(0.14) : Color.primary.opacity(0.07))
+              )
+            }
+            .buttonStyle(.plain)
+            .disabled(model.streamingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .opacity(model.streamingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.45 : 1)
+            .help("Скопировать текущий текст в буфер обмена")
+
+            if model.streamingPaused, let target = model.target {
+              Button { action { model.onRetarget(target) } } label: {
+                HStack(spacing: 4) {
+                  Image(systemName: "arrow.turn.down.right")
+                    .font(.system(size: 10, weight: .semibold))
+                  Text("Сюда")
+                    .font(.system(size: 11.5, weight: .semibold))
+                }
+                .fixedSize()
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .foregroundColor(.orange)
+                .background(
+                  RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.orange.opacity(0.15))
+                )
+              }
+              .buttonStyle(.plain)
+              .help("Переключить потоковую вставку в текущее активное окно")
+            }
+
+            Spacer(minLength: 0)
+
+            HUDButton(title: "Отменить", filled: false) { action(model.onCancel) }
+            HUDButton(title: "Готово", filled: true) { action(model.onStop) }
+          }
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
+        .overlay(
+          RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .strokeBorder(
+              LinearGradient(
+                colors: [
+                  (model.streamingPaused ? Color.orange : warmAccent).opacity(0.42),
+                  (model.streamingPaused ? Color.orange : warmAccent).opacity(0.12),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+              ),
+              lineWidth: 1
+            )
+            .allowsHitTesting(false)
+        )
+        .animation(.spring(response: 0.30, dampingFraction: 0.82), value: model.streamingPaused)
+      } else if model.mode == .timer {
         // Только значок и две кнопки: время и уровень живут в большой плашке.
         HStack(spacing: 4) {
           if displayState == .recording || displayState == .transcribing {
@@ -98,6 +265,13 @@ struct HUDView: View {
                 .overlay(alignment: .bottomTrailing) { if model.enter { enterMark.offset(x: 2, y: 2) } }
             }
             Spacer(minLength: 0)
+            if !recording, let target = model.target {
+              Button { action { model.onRetarget(target) } } label: {
+                Image(systemName: "scope").frame(width: 24, height: 24)
+              }.buttonStyle(PlainButtonStyle())
+                .accessibilityLabel(model.label("retarget", "Зафиксировать"))
+                .help(model.label("retargetHelp", "Поставьте курсор в нужное поле и нажмите, чтобы запомнить место вставки"))
+            }
             if recording {
               Button { action(model.onCancel) } label: {
                 Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
@@ -135,16 +309,25 @@ struct HUDView: View {
             HUDButton(title: "Остановить", filled: true) { action(model.onStop) }
           } else if displayState == .transcribing {
             ProgressView().controlSize(.small).scaleEffect(0.7).frame(width: 20)
-            if model.fieldHint {
-              let hint = model.label("fieldHint", "Поставьте курсор в поле — текст вставится сюда сам")
+            if model.target != nil {
+              let hint = model.fieldHint
+                ? (model.field == "no"
+                  ? model.label("fieldHint", "Поле не найдено · результат в буфер")
+                  : model.label("fieldUnknown", "Поле не проверено · попробуем вставить"))
+                : model.label("fieldSaved", "Место вставки сохранено")
               Text(hint).font(.system(size: 12, weight: .medium)).foregroundColor(.secondary)
-                .lineLimit(1).minimumScaleFactor(0.75).help(hint)
+                .lineLimit(2).help(hint)
             } else {
               Text("Распознаю…").font(.system(size: 13, weight: .medium))
             }
             if model.enter { enterMark }
             if count > 0 { queue }
             Spacer(minLength: 0)
+            if let target = model.target {
+              HUDButton(title: model.label("retarget", "Зафиксировать"), filled: false) {
+                action { model.onRetarget(target) }
+              }.help(model.label("retargetHelp", "Поставьте курсор в нужное поле и нажмите, чтобы запомнить место вставки"))
+            }
             Button { action(model.onAbort) } label: {
               Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).frame(width: 28, height: 32)
             }.buttonStyle(PlainButtonStyle()).help("Отменить распознавание")
@@ -158,9 +341,7 @@ struct HUDView: View {
     }
     .frame(width: model.size.width, height: model.size.height)
     .contentShape(Rectangle())
-    .highPriorityGesture(DragGesture(minimumDistance: 4, coordinateSpace: .global)
-      .onChanged { model.onMove($0.translation, false) }
-      .onEnded { model.onMove($0.translation, true) })
+    .modifier(HUDDragModifier(enabled: !model.showsStreamingCard, onMove: model.onMove))
     .scaleEffect(model.scale)
     .frame(width: model.size.width * model.scale, height: model.size.height * model.scale)
   }
@@ -181,6 +362,102 @@ struct HUDView: View {
     case .silent: return "Ничего не записалось"
     case .cancelled: return "Отменено · запись сохранена"
     default: return ""
+    }
+  }
+}
+
+private struct HUDDragModifier: ViewModifier {
+  let enabled: Bool
+  let onMove: (CGSize, Bool) -> Void
+  func body(content: Content) -> some View {
+    if enabled {
+      content.highPriorityGesture(DragGesture(minimumDistance: 4, coordinateSpace: .global)
+        .onChanged { onMove($0.translation, false) }
+        .onEnded { onMove($0.translation, true) })
+    } else {
+      content
+    }
+  }
+}
+
+/// Нативный NSScrollView + NSTextView для потоковой подложки:
+/// трекпад и колесо мыши прокручивают текст плавно даже в неактивирующей панели,
+/// автопрокрутка вниз работает автоматически, если пользователь не отмотал вверх.
+private struct StreamingTextScrollView: NSViewRepresentable {
+  let text: String
+  let placeholder: String
+  let showCaret: Bool
+
+  func makeNSView(context: Context) -> NSScrollView {
+    let scroll = NSScrollView()
+    scroll.drawsBackground = false
+    scroll.borderType = .noBorder
+    scroll.hasVerticalScroller = true
+    scroll.hasHorizontalScroller = false
+    scroll.autohidesScrollers = true
+    scroll.scrollerStyle = .overlay
+
+    let tv = NSTextView()
+    tv.isEditable = false
+    tv.isSelectable = true
+    tv.drawsBackground = false
+    tv.isVerticallyResizable = true
+    tv.isHorizontallyResizable = false
+    tv.autoresizingMask = [.width]
+    tv.textContainerInset = NSSize(width: 0, height: 2)
+    tv.textContainer?.widthTracksTextView = true
+    tv.textContainer?.lineFragmentPadding = 0
+    scroll.documentView = tv
+    return scroll
+  }
+
+  func updateNSView(_ scroll: NSScrollView, context: Context) {
+    guard let tv = scroll.documentView as? NSTextView else { return }
+    let clip = scroll.contentView
+    let docHeight = tv.frame.height
+    let visibleBottom = clip.bounds.origin.y + clip.bounds.height
+    let wasNearBottom = docHeight <= clip.bounds.height + 16 || visibleBottom >= docHeight - 24
+
+    let trimmed = text
+    let attr = NSMutableAttributedString()
+    let para = NSMutableParagraphStyle()
+    para.lineSpacing = 3
+    if trimmed.isEmpty {
+      attr.append(NSAttributedString(
+        string: placeholder,
+        attributes: [
+          .font: NSFont.systemFont(ofSize: 13, weight: .regular),
+          .foregroundColor: NSColor.secondaryLabelColor,
+          .paragraphStyle: para,
+        ]
+      ))
+    } else {
+      attr.append(NSAttributedString(
+        string: trimmed,
+        attributes: [
+          .font: NSFont.systemFont(ofSize: 13, weight: .regular),
+          .foregroundColor: NSColor.labelColor,
+          .paragraphStyle: para,
+        ]
+      ))
+      if showCaret {
+        attr.append(NSAttributedString(
+          string: " ▍",
+          attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: NSColor(calibratedRed: 0.96, green: 0.72, blue: 0.40, alpha: 0.9),
+            .paragraphStyle: para,
+          ]
+        ))
+      }
+    }
+
+    if tv.attributedString() != attr {
+      tv.textStorage?.setAttributedString(attr)
+      tv.layoutManager?.ensureLayout(for: tv.textContainer!)
+      if wasNearBottom {
+        tv.scrollToEndOfDocument(nil)
+      }
     }
   }
 }
@@ -282,6 +559,10 @@ final class RecordingHUD {
   private var editorCorner = 0
   var levelSource: () -> Double = { 0 }
   var liveSource: () -> Bool = { true }
+  var onRetarget: (Int) -> Void {
+    get { model.onRetarget }
+    set { model.onRetarget = newValue }
+  }
   var onModeChanged: (String) -> Void = { _ in }
   var onStatusChanged: (Bool) -> Void = { _ in }
   var currentPlacement: HUDPlacement { placement }
@@ -295,10 +576,11 @@ final class RecordingHUD {
 
   init(onCancel: @escaping () -> Void, onStop: @escaping () -> Void,
        onAbort: @escaping () -> Void, onClearQueue: @escaping () -> Void,
-       onRecord: @escaping () -> Void, defaults: UserDefaults = .standard) {
+       onRecord: @escaping () -> Void, onCopy: @escaping () -> Void = {},
+       defaults: UserDefaults = .standard) {
     self.defaults = defaults
     model.onCancel = onCancel; model.onStop = onStop; model.onAbort = onAbort
-    model.onClearQueue = onClearQueue; model.onRecord = onRecord
+    model.onClearQueue = onClearQueue; model.onRecord = onRecord; model.onCopy = onCopy
     if let saved = defaults.dictionary(forKey: placementKey) {
       placement = HUDPlacement(x: saved["x"] as? Double, y: saved["y"] as? Double, scale: saved["scale"] as? Double ?? 1)
     }
@@ -351,6 +633,7 @@ final class RecordingHUD {
     positionEditor(animated: true)
   }
   private func captureCenter() {
+    guard placement.x == nil && placement.y == nil else { return }
     placement.capture(origin: restingOrigin, in: workArea, size: size)
   }
   private func move(_ offset: CGSize, ended: Bool) {
@@ -367,13 +650,12 @@ final class RecordingHUD {
     if ended { dragOrigin = nil; dragPointer = nil; if !model.editing { persist() } }
   }
   func setScale(_ scale: Double) {
-    captureCenter(); placement.scale = HUDPlacement.validScale(scale); model.scale = placement.scale
+    placement.scale = HUDPlacement.validScale(scale); model.scale = placement.scale
     resize(); if !model.editing { persist() }
   }
   func setMode(_ value: String, notify: Bool = false) {
     let next = IndicatorStyle(rawValue: value) ?? .panel
     if model.mode != next {
-      if model.mode.floating { captureCenter() }
       dragOrigin = nil; dragPointer = nil
       model.mode = next
       refreshVisibility()
@@ -390,7 +672,7 @@ final class RecordingHUD {
     if let mode = labels["mode"] { setMode(mode) }
     model.labels.merge(labels) { _, new in new }
     savedPlacement = placement; savedMode = model.mode; layoutScreen = currentScreen
-    captureCenter(); model.editing = true
+    model.editing = true
     let overlay = NSPanel(contentRect: workArea, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     overlay.level = .floating; overlay.isOpaque = false; overlay.backgroundColor = .clear; overlay.ignoresMouseEvents = true
     overlay.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
@@ -424,7 +706,6 @@ final class RecordingHUD {
   }
   func finishEditing(save: Bool) {
     guard model.editing else { return }
-    if save { captureCenter() }
     model.editing = false
     if !save {
       placement = savedPlacement; model.scale = placement.scale; model.mode = savedMode
@@ -450,15 +731,27 @@ final class RecordingHUD {
       }
     } else { editor.setFrameOrigin(target.origin) }
   }
-  func updateQueue(pending: Int, processing: Bool, enter: Bool = false, fieldHint: Bool = false, labels: [String: String] = [:]) {
+  func updateQueue(pending: Int, processing: Bool, enter: Bool = false, fieldHint: Bool = false, labels: [String: String] = [:], target: Int? = nil, field: String = "unknown") {
     let before = size, origin = restingOrigin
     model.labels.merge(labels) { _, new in new }; model.pending = max(0, pending); model.processing = processing; model.enter = enter; model.fieldHint = fieldHint
+    model.target = target; model.field = field
     preserveCenter(from: before, origin: origin)
     if size != before && panel != nil { resize() }
   }
+  func updateStreaming(active: Bool, overlay: Bool, paused: Bool, text: String) {
+    let before = size, origin = restingOrigin
+    model.streaming = active
+    model.streamingOverlay = overlay
+    model.streamingPaused = paused
+    model.streamingText = text
+    preserveCenter(from: before, origin: origin)
+    if size != before && panel != nil { resize() }
+    if active && overlay && model.state == .recording {
+      refreshVisibility()
+    }
+  }
   private func preserveCenter(from before: NSSize, origin: NSPoint) {
     if size != before {
-      placement.capture(origin: origin, in: workArea, size: before)
       if let start = dragOrigin {
         dragOrigin = NSPoint(x: start.x + restingOrigin.x - origin.x, y: start.y + restingOrigin.y - origin.y)
       }
@@ -500,7 +793,7 @@ final class RecordingHUD {
   private func refreshVisibility() {
     showNumber += 1
     onStatusChanged(model.mode == .status && (model.state == .recording || model.editing))
-    guard model.mode.floating && (model.editing || model.state != .hidden) else {
+    guard (model.mode.floating || model.showsStreamingCard) && (model.editing || model.state != .hidden) else {
       panel?.orderOut(nil); return
     }
     let window = build(), appearing = !window.isVisible
@@ -551,9 +844,12 @@ struct HUDPlacement {
             y: min(max(work.minY, work.maxY - size.height), max(work.minY, origin.y)))
   }
   func origin(in work: NSRect, size: NSSize) -> NSPoint {
-    clamp(NSPoint(x: work.minX + (x ?? 0.5) * work.width - size.width / 2,
-                  y: y.map { work.maxY - $0 * work.height - size.height / 2 }
-                    ?? work.minY + 92), in: work, size: size)
+    let rangeX = max(0, work.width - size.width)
+    let rangeY = max(0, work.height - size.height)
+    let ox = work.minX + (x ?? 0.5) * rangeX
+    let oy = y.map { work.maxY - size.height - $0 * rangeY }
+      ?? (work.minY + 92 + (52 - size.height) / 2)
+    return clamp(NSPoint(x: ox, y: oy), in: work, size: size)
   }
   func snap(_ origin: NSPoint, in work: NSRect, size: NSSize) -> NSPoint {
     var p = origin
@@ -563,8 +859,10 @@ struct HUDPlacement {
   }
   mutating func capture(origin: NSPoint, in work: NSRect, size: NSSize) {
     guard work.width > 0, work.height > 0 else { return }
-    x = min(1, max(0, (origin.x + size.width / 2 - work.minX) / work.width))
-    y = min(1, max(0, (work.maxY - origin.y - size.height / 2) / work.height))
+    let rangeX = work.width - size.width
+    let rangeY = work.height - size.height
+    x = rangeX > 0 ? min(1, max(0, (origin.x - work.minX) / rangeX)) : 0.5
+    y = rangeY > 0 ? min(1, max(0, (work.maxY - size.height - origin.y) / rangeY)) : 0.5
   }
 }
 

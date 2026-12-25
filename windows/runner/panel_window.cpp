@@ -426,18 +426,31 @@ HudArea HudWindow::WorkArea() const {
 }
 
 void HudWindow::CaptureCenter() {
+  if (placement_.positioned) return;
   double factor = DpiScale() * placement_.scale;
   double width = (mode_ == "timer" ? 92 : HudPanelWidth(queued_, editing_)) * factor;
   double height = (mode_ == "timer" ? 34 : kHudHeight) * factor;
   placement_.Capture(placement_.Origin(WorkArea(), width, height, 92 * DpiScale()), WorkArea(), width, height);
 }
 
+void HudWindow::SetStreaming(bool active, bool overlay, bool paused,
+                             const std::string& text) {
+  const bool was_card = shows_streaming_card();
+  streaming_ = active;
+  streaming_overlay_ = overlay;
+  streaming_paused_ = paused;
+  streaming_text_ = text;
+  if (shows_streaming_card() != was_card) {
+    ResizeAndPosition();
+    if (shows_streaming_card() && wanted_visible_) ShowReady();
+  }
+}
+
 void HudWindow::SetQueue(bool queued) {
   if (queued_ == queued) return;
-  const bool resizing = mode_ == "panel" && !editing_;
+  const bool resizing = mode_ == "panel" && !editing_ && !shows_streaming_card();
   const double old_width = HudPanelWidth(queued_, editing_) * DpiScale() * placement_.scale;
   const auto old_origin = placement_.Origin(WorkArea(), old_width, kHudHeight * DpiScale() * placement_.scale, 92 * DpiScale());
-  if (resizing) CaptureCenter();
   queued_ = queued;
   if (resizing) {
     if (dragging_) {
@@ -452,7 +465,6 @@ void HudWindow::SetQueue(bool queued) {
 void HudWindow::SetMode(const std::string& value) {
   std::string next = (value == "status" || value == "timer" || value == "off") ? value : "panel";
   if (next == mode_) return;
-  if (floating()) CaptureCenter();
   dragging_ = false;
   mode_ = next;
   ResizeAndPosition();
@@ -463,8 +475,19 @@ void HudWindow::SetMode(const std::string& value) {
 void HudWindow::ResizeAndPosition() {
   if (!window_) return;
   const double dpi = DpiScale();
-  int width = static_cast<int>((is_editor_ ? 360 : mode_ == "timer" ? 92 : HudPanelWidth(queued_, editing_)) * (is_editor_ ? 1 : placement_.scale) * dpi);
-  int height = static_cast<int>((is_editor_ ? 228 : mode_ == "timer" ? 34 : kHudHeight) * (is_editor_ ? 1 : placement_.scale) * dpi);
+  const double scale = is_editor_ ? 1.0 : placement_.scale;
+  const int logical_w = is_editor_
+      ? 360
+      : shows_streaming_card()
+          ? 440
+          : (mode_ == "timer" ? 92 : HudPanelWidth(queued_, editing_));
+  const int logical_h = is_editor_
+      ? 228
+      : shows_streaming_card()
+          ? 148
+          : (mode_ == "timer" ? 34 : kHudHeight);
+  int width = static_cast<int>(logical_w * scale * dpi);
+  int height = static_cast<int>(logical_h * scale * dpi);
   auto point = placement_.Origin(WorkArea(), width, height, 92 * dpi);
   if (is_editor_) {
     RECT rect; GetWindowRect(window_, &rect);
@@ -545,7 +568,7 @@ void HudWindow::RevealAfterFrame() {
 
 void HudWindow::Configure(const flutter::DartProject& base, const std::function<void(flutter::BinaryMessenger*)>& on_ready) {
   if (!window_ || editing_) return;
-  saved_ = placement_; saved_mode_ = mode_; CaptureCenter(); editing_ = true;
+  saved_ = placement_; saved_mode_ = mode_; editing_ = true;
   POINT pointer; GetCursorPos(&pointer); monitor_ = MonitorFromPoint(pointer, MONITOR_DEFAULTTONEAREST);
   WNDCLASSW wc = {}; wc.lpfnWndProc = GuidesProc;
   wc.hInstance = GetModuleHandle(nullptr); wc.lpszClassName = L"TsukikoHUDGuides";
@@ -572,7 +595,7 @@ void HudWindow::Configure(const flutter::DartProject& base, const std::function<
 
 void HudWindow::FinishEditing(bool save) {
   if (!editing_) return;
-  if (save) { CaptureCenter(); SavePlacement(); } else { placement_ = saved_; mode_ = saved_mode_; }
+  if (save) { SavePlacement(); } else { placement_ = saved_; mode_ = saved_mode_; }
   dragging_ = false; editing_ = false;
   if (editor_) editor_->Hide();
   if (previous_focus_ && IsWindow(previous_focus_)) SetForegroundWindow(previous_focus_);
@@ -590,7 +613,6 @@ void HudWindow::ResetPosition() {
 }
 
 void HudWindow::SetScale(double scale) {
-  CaptureCenter();
   placement_.scale = HudPlacement::ValidScale(scale);
   ResizeAndPosition();
   if (!editing_) SavePlacement();

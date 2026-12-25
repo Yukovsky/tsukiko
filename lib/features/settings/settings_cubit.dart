@@ -159,6 +159,7 @@ class SettingsCubit extends Cubit<SettingsState> {
         profile?.hasWakeTemplatesFor(_dictation.wakeWord) ?? false;
     final closeExists =
         profile?.hasCloseTemplatesFor(_dictation.closeWord) ?? false;
+    final enterExists = false;
     final profileExists =
         wakeExists && (_dictation.closeWord.trim().isEmpty || closeExists);
     // Образцы, записанные до того, как калибровка запоминала написания:
@@ -194,12 +195,17 @@ class SettingsCubit extends Cubit<SettingsState> {
         speakerProfileExists: profileExists,
         wakeProfileExists: wakeExists,
         closeProfileExists: closeExists,
+        enterProfileExists: enterExists,
         calibrationOutdated: spellingsMissing,
         ownVoiceOnly: _dictation.ownVoiceOnly && ownVoice != null,
         ownVoiceThreshold: _dictation.ownVoiceThreshold,
         ownVoiceRecordedAt: ownVoice?.createdAt,
         ownVoiceSpeechMs: ownVoice?.speechMs,
         clearOwnVoice: ownVoice == null,
+        streamingMode: _dictation.streamingMode,
+        streamingOutput: _dictation.streamingOutput,
+        streamingWindowBehavior: _dictation.streamingWindowBehavior,
+        systemAudioCancellation: _dictation.systemAudioCancellation,
       ),
     );
   }
@@ -409,6 +415,17 @@ class SettingsCubit extends Cubit<SettingsState> {
   void setReturnToTarget(bool v) => _saveDictation((d) => d.returnToTarget = v);
   void setWarnNoField(bool v) => _saveDictation((d) => d.warnNoField = v);
 
+  void setStreamingMode(bool v) => _saveDictation((d) => d.streamingMode = v);
+
+  void setStreamingOutput(StreamingOutputMode v) =>
+      _saveDictation((d) => d.streamingOutput = v);
+
+  void setStreamingWindowBehavior(StreamingWindowBehavior v) =>
+      _saveDictation((d) => d.streamingWindowBehavior = v);
+
+  void setSystemAudioCancellation(bool v) =>
+      _saveDictation((d) => d.systemAudioCancellation = v);
+
   void setHud(bool v) => _saveDictation((d) => d.hud = v);
 
   void setWakeWordEnabled(bool v) => _saveDictation((d) {
@@ -451,6 +468,10 @@ class SettingsCubit extends Cubit<SettingsState> {
   void deleteCloseProfile() {
     final profile = SpeakerProfile.load();
     profile?.clearCloseCalibration();
+    _saveDictation((d) {});
+  }
+
+  void deleteEnterProfile() {
     _saveDictation((d) {});
   }
 

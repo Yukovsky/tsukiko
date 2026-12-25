@@ -26,8 +26,10 @@ struct HudPlacement {
             std::clamp(p.y, work.top, work.top + std::max(0.0, work.height - height))};
   }
   HudPoint Origin(HudArea work, double width, double height, double bottom_gap = 92) const {
-    return Clamp({work.left + (positioned ? x : .5) * work.width - width / 2,
-                  positioned ? work.top + y * work.height - height / 2
+    const double range_x = std::max(0.0, work.width - width);
+    const double range_y = std::max(0.0, work.height - height);
+    return Clamp({work.left + (positioned ? x : .5) * range_x,
+                  positioned ? work.top + y * range_y
                              : work.top + work.height - height - bottom_gap}, work, width, height);
   }
   HudPoint Snap(HudPoint p, HudArea work, double width, double height, double threshold = 12) const {
@@ -39,8 +41,10 @@ struct HudPlacement {
   }
   void Capture(HudPoint p, HudArea work, double width, double height) {
     if (work.width <= 0 || work.height <= 0) return;
-    x = std::clamp((p.x + width / 2 - work.left) / work.width, 0.0, 1.0);
-    y = std::clamp((p.y + height / 2 - work.top) / work.height, 0.0, 1.0);
+    const double range_x = work.width - width;
+    const double range_y = work.height - height;
+    x = range_x > 0 ? std::clamp((p.x - work.left) / range_x, 0.0, 1.0) : 0.5;
+    y = range_y > 0 ? std::clamp((p.y - work.top) / range_y, 0.0, 1.0) : 0.5;
     positioned = true;
   }
 };

@@ -8,7 +8,12 @@ import '../../core/models.dart';
 import '../../core/skill_install.dart';
 import '../../core/text_commands.dart';
 import '../../core/vocabulary.dart';
-import '../../core/whisper_server.dart' show Hotkey, PhraseCompletionMode;
+import '../../core/whisper_server.dart'
+    show
+        Hotkey,
+        PhraseCompletionMode,
+        StreamingOutputMode,
+        StreamingWindowBehavior;
 
 /// Сколько потоков предложить на выбор.
 ///
@@ -81,12 +86,17 @@ class SettingsState extends Equatable {
     this.speakerProfileExists = false,
     this.wakeProfileExists = false,
     this.closeProfileExists = false,
+    this.enterProfileExists = false,
     this.calibrationOutdated = false,
     this.speakerThreshold = 0.60,
     this.ownVoiceOnly = false,
     this.ownVoiceThreshold = 0.45,
     this.ownVoiceRecordedAt,
     this.ownVoiceSpeechMs = 0,
+    this.streamingMode = false,
+    this.streamingOutput = StreamingOutputMode.overlay,
+    this.streamingWindowBehavior = StreamingWindowBehavior.pauseAndBuffer,
+    this.systemAudioCancellation = false,
     // приложение
     this.toLibrary = true,
     this.saveNextToSource = false,
@@ -232,6 +242,7 @@ class SettingsState extends Equatable {
   final bool speakerProfileExists;
   final bool wakeProfileExists;
   final bool closeProfileExists;
+  final bool enterProfileExists;
 
   /// Образцы есть, а написаний слова в них нет: стоит перезаписать.
   final bool calibrationOutdated;
@@ -243,6 +254,11 @@ class SettingsState extends Equatable {
   final double ownVoiceThreshold;
   final DateTime? ownVoiceRecordedAt;
   final int ownVoiceSpeechMs;
+
+  final bool streamingMode;
+  final StreamingOutputMode streamingOutput;
+  final StreamingWindowBehavior streamingWindowBehavior;
+  final bool systemAudioCancellation;
 
   // ── приложение ────────────────────────────────────────────────────────────
 
@@ -340,6 +356,7 @@ class SettingsState extends Equatable {
     bool? speakerProfileExists,
     bool? wakeProfileExists,
     bool? closeProfileExists,
+    bool? enterProfileExists,
     bool? calibrationOutdated,
     double? speakerThreshold,
     bool? ownVoiceOnly,
@@ -347,6 +364,10 @@ class SettingsState extends Equatable {
     DateTime? ownVoiceRecordedAt,
     int? ownVoiceSpeechMs,
     bool clearOwnVoice = false,
+    bool? streamingMode,
+    StreamingOutputMode? streamingOutput,
+    StreamingWindowBehavior? streamingWindowBehavior,
+    bool? systemAudioCancellation,
     bool? toLibrary,
     bool? saveNextToSource,
     bool? diarizeDefault,
@@ -419,6 +440,7 @@ class SettingsState extends Equatable {
     speakerProfileExists: speakerProfileExists ?? this.speakerProfileExists,
     wakeProfileExists: wakeProfileExists ?? this.wakeProfileExists,
     closeProfileExists: closeProfileExists ?? this.closeProfileExists,
+    enterProfileExists: enterProfileExists ?? this.enterProfileExists,
     calibrationOutdated: calibrationOutdated ?? this.calibrationOutdated,
     speakerThreshold: speakerThreshold ?? this.speakerThreshold,
     ownVoiceOnly: ownVoiceOnly ?? this.ownVoiceOnly,
@@ -429,6 +451,12 @@ class SettingsState extends Equatable {
     ownVoiceSpeechMs: clearOwnVoice
         ? 0
         : (ownVoiceSpeechMs ?? this.ownVoiceSpeechMs),
+    streamingMode: streamingMode ?? this.streamingMode,
+    streamingOutput: streamingOutput ?? this.streamingOutput,
+    streamingWindowBehavior:
+        streamingWindowBehavior ?? this.streamingWindowBehavior,
+    systemAudioCancellation:
+        systemAudioCancellation ?? this.systemAudioCancellation,
     toLibrary: toLibrary ?? this.toLibrary,
     saveNextToSource: saveNextToSource ?? this.saveNextToSource,
     diarizeDefault: diarizeDefault ?? this.diarizeDefault,
@@ -491,12 +519,17 @@ class SettingsState extends Equatable {
     speakerProfileExists,
     wakeProfileExists,
     closeProfileExists,
+    enterProfileExists,
     calibrationOutdated,
     speakerThreshold,
     ownVoiceOnly,
     ownVoiceThreshold,
     ownVoiceRecordedAt,
     ownVoiceSpeechMs,
+    streamingMode,
+    streamingOutput,
+    streamingWindowBehavior,
+    systemAudioCancellation,
     toLibrary,
     saveNextToSource,
     diarizeDefault,

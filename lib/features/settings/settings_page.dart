@@ -19,7 +19,12 @@ import '../../core/recognition.dart';
 import '../../core/skill_install.dart';
 import '../../core/transcript.dart';
 import '../../core/wakeword/keyword_tokenizer.dart' show effectiveEnterWord;
-import '../../core/whisper_server.dart' show Hotkey, PhraseCompletionMode;
+import '../../core/whisper_server.dart'
+    show
+        Hotkey,
+        PhraseCompletionMode,
+        StreamingOutputMode,
+        StreamingWindowBehavior;
 import '../../design/design.dart';
 import '../../l10n/gen/app_localizations.dart';
 import '../../platform/bridge.dart';
@@ -548,6 +553,85 @@ class _SettingsBodyState extends State<SettingsBody>
     Hint(l10n.hintThreads),
     const SizedBox(height: Gap.item),
     Check(l10n.checkPunctuate, s.punctuate, _cubit.setPunctuate),
+    SectionTitle(l10n.sectionStreaming),
+    Builder(
+      builder: (context) {
+        final model = s.dictationModelInUse;
+        final supported = recognitionModelSupportsStreaming(model);
+        final modelName = model.isEmpty
+            ? '—'
+            : modelDisplayName(model);
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Opacity(
+              opacity: supported ? 1 : 0.5,
+              child: Check(
+                l10n.checkStreamingMode,
+                s.streamingMode && supported,
+                supported ? _cubit.setStreamingMode : (_) {},
+              ),
+            ),
+            Hint(
+              supported
+                  ? l10n.hintStreamingSupported
+                  : l10n.hintStreamingUnsupported(modelName),
+              under: true,
+            ),
+            if (supported && s.streamingMode) ...[
+              const SizedBox(height: Gap.inner),
+              _SegmentedPicker<StreamingOutputMode>(
+                value: s.streamingOutput,
+                onChanged: _cubit.setStreamingOutput,
+                options: [
+                  (StreamingOutputMode.liveTyping, l10n.streamingOutputLive),
+                  (StreamingOutputMode.overlay, l10n.streamingOutputOverlay),
+                ],
+              ),
+              Hint(
+                s.streamingOutput == StreamingOutputMode.liveTyping
+                    ? l10n.hintStreamingOutputLive
+                    : l10n.hintStreamingOutputOverlay,
+              ),
+              if (s.streamingOutput == StreamingOutputMode.liveTyping) ...[
+                const SizedBox(height: Gap.inner),
+                _Field(
+                  l10n.labelStreamingWindowSwitch,
+                  _SegmentedPicker<StreamingWindowBehavior>(
+                    value: s.streamingWindowBehavior,
+                    onChanged: _cubit.setStreamingWindowBehavior,
+                    options: [
+                      (
+                        StreamingWindowBehavior.pauseAndBuffer,
+                        l10n.streamingWindowPause,
+                      ),
+                      (
+                        StreamingWindowBehavior.followActiveWindow,
+                        l10n.streamingWindowFollow,
+                      ),
+                    ],
+                  ),
+                ),
+                Hint(
+                  s.streamingWindowBehavior ==
+                          StreamingWindowBehavior.pauseAndBuffer
+                      ? l10n.hintStreamingWindowPause
+                      : l10n.hintStreamingWindowFollow,
+                  under: true,
+                ),
+              ],
+            ],
+          ],
+        );
+      },
+    ),
+    SectionTitle(l10n.sectionAudioSubtraction),
+    Check(
+      l10n.checkSystemAudioCancellation,
+      s.systemAudioCancellation,
+      _cubit.setSystemAudioCancellation,
+    ),
+    Hint(l10n.hintSystemAudioCancellation, under: true),
     SectionTitle(l10n.sectionModelInMemory),
     _Field(
       l10n.fieldKeepModel,
@@ -719,10 +803,28 @@ class _SettingsBodyState extends State<SettingsBody>
         word: s.closeWord,
         isCalibrated: s.closeProfileExists,
         isWordEmpty: s.closeWord.trim().isEmpty,
-        onCalibrate: () => _openCloseCalibration(s.closeWord),
+        onCalibrate: () => _openCompletionCalibration(s.closeWord),
         onDelete: () => _cubit.deleteCloseProfile(),
         l10n: l10n,
       ),
+      if (effectiveEnterWord(
+        s.enterWord,
+        s.wakeWord,
+        s.closeWord,
+      ).isNotEmpty) ...[
+        const SizedBox(height: Gap.inner),
+        _buildCalibrationCard(
+          context: context,
+          title: l10n.calibrationEnterTitle,
+          word: s.enterWord,
+          isCalibrated: s.enterProfileExists,
+          isWordEmpty: false,
+          onCalibrate: () =>
+              _openCompletionCalibration(s.enterWord, enter: true),
+          onDelete: _cubit.deleteEnterProfile,
+          l10n: l10n,
+        ),
+      ],
     ],
     ..._ownVoiceSection(s),
     SectionTitle(l10n.wakeDiagnosticsTitle),
@@ -1007,13 +1109,18 @@ class _SettingsBodyState extends State<SettingsBody>
     }
   }
 
-  Future<bool?> _openCloseCalibration(String closeWord) async {
+  Future<bool?> _openCompletionCalibration(
+    String word, {
+    bool enter = false,
+  }) async {
     await _cubit.bridge.setCalibrationActive(true);
     try {
       if (!mounted) return null;
-      final result = await VoiceCalibrationSheet.showClose(
+      final result = await VoiceCalibrationSheet.show(
         context,
-        closeWord: closeWord,
+        target: VoiceCalibrationTarget.close,
+        wakeWord: '',
+        closeWord: word,
         bridge: _cubit.bridge,
         onProfileCreated: _cubit.refreshSpeakerProfile,
       );

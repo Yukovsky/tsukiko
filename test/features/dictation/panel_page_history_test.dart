@@ -641,7 +641,10 @@ void main() {
       await pumpPanel(tester, mode: mode);
       await tester.binding.setSurfaceSize(const Size(320, 600));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Предыдущие записи (19)'));
+      final toggle = find.text('Предыдущие записи (19)');
+      await tester.ensureVisible(toggle);
+      await tester.pumpAndSettle();
+      await tester.tap(toggle);
       await tester.pumpAndSettle();
       final list = find.byType(ListView);
       expect(tester.getSize(list).height, lessThanOrEqualTo(180));

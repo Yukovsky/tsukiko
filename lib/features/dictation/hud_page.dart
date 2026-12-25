@@ -95,6 +95,18 @@ class _HudViewState extends State<HudView> {
   bool _dragMoved = false;
   int _pending = 0;
   bool _processing = false;
+  bool _streaming = false;
+  bool _streamingOverlay = false;
+  bool _streamingPaused = false;
+  String _streamingText = '';
+  int? _target;
+  final ScrollController _streamScroll = ScrollController();
+
+  bool get _showsStreamingCard =>
+      !_editing &&
+      _state == HudState.recording &&
+      _streaming &&
+      (_streamingOverlay || _streamingPaused || _streamingText.isNotEmpty);
 
   HudState _state = HudState.hidden;
   Duration _elapsed = Duration.zero;
@@ -138,6 +150,7 @@ class _HudViewState extends State<HudView> {
     _queue?.cancel();
     _layout?.cancel();
     _ticker?.cancel();
+    _streamScroll.dispose();
     super.dispose();
   }
 
@@ -191,10 +204,24 @@ class _HudViewState extends State<HudView> {
 
   void _onQueue(Map<String, dynamic> queue) {
     if (!mounted) return;
+    final nextText = (queue['streamingText'] as String?) ?? '';
+    final textChanged = nextText != _streamingText;
     setState(() {
       _pending = (queue['pending'] as num?)?.toInt() ?? 0;
       _processing = queue['processing'] == true;
+      _streaming = queue['streaming'] == true;
+      _streamingOverlay = queue['streamingOverlay'] == true;
+      _streamingPaused = queue['streamingPaused'] == true;
+      _streamingText = nextText;
+      _target = (queue['target'] as num?)?.toInt();
     });
+    if (textChanged && _showsStreamingCard) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_streamScroll.hasClients) {
+          _streamScroll.jumpTo(_streamScroll.position.maxScrollExtent);
+        }
+      });
+    }
   }
 
   void _onState(HudState state) {
@@ -259,6 +286,132 @@ class _HudViewState extends State<HudView> {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final width = MediaQuery.sizeOf(context).width / _scale;
+    if (_showsStreamingCard) {
+      const cardHeight = 148.0;
+      return Focus(
+        autofocus: true,
+        child: SizedBox(
+          width: width * _scale,
+          height: cardHeight * _scale,
+          child: FittedBox(
+            child: Container(
+              width: width,
+              height: cardHeight,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+              decoration: hudDecoration(context),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _draggable(
+                    Row(
+                      children: [
+                        Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            color: _streamingPaused
+                                ? MacosColors.systemOrangeColor
+                                : const Color(0xFFF5B866),
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _streamingPaused
+                                ? 'Окно переключено · буфер'
+                                : (_streamingOverlay
+                                    ? l10n.streamingOutputOverlay
+                                    : l10n.panelStreamingMode),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: _streamingPaused
+                                  ? MacosColors.systemOrangeColor
+                                  : const Color(0xFFF5B866),
+                            ),
+                          ),
+                        ),
+                        Text(
+                          _time,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w500,
+                            color: Surface.secondaryText(context),
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Expanded(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Surface.hairline(context).withValues(alpha: 0.35),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: SingleChildScrollView(
+                        controller: _streamScroll,
+                        child: Text(
+                          _streamingText.isEmpty
+                              ? l10n.panelStreamingActiveHint
+                              : '$_streamingText ▍',
+                          style: TextStyle(
+                            fontSize: 13,
+                            height: 1.38,
+                            color: _streamingText.isEmpty
+                                ? Surface.secondaryText(context)
+                                : null,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      if (_streamingText.trim().isNotEmpty)
+                        _HudButton(
+                          title: l10n.buttonCopy,
+                          filled: false,
+                          onPressed: () => _action('copy'),
+                        ),
+                      if (_streamingPaused && _target != null) ...[
+                        const SizedBox(width: 6),
+                        _HudButton(
+                          title: 'Сюда',
+                          filled: false,
+                          onPressed: () => _action('retarget'),
+                        ),
+                      ],
+                      const Spacer(),
+                      _HudButton(
+                        title: l10n.hudCancel,
+                        filled: false,
+                        onPressed: () => _action('cancel'),
+                      ),
+                      const SizedBox(width: 6),
+                      _HudButton(
+                        title: l10n.hudStop,
+                        filled: true,
+                        onPressed: () => _action('stop'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
     final compact = _mode == IndicatorMode.timer;
     final height = compact ? 34.0 : 52.0;
     final row = compact ? _timerContent(l10n) : _content(l10n);

@@ -21,3 +21,15 @@ String engineTechnicalName(RecognitionEngine engine) => switch (engine) {
 /// Не отправляем человеку ложное обещание в виде принятого параметра.
 bool recognitionModelSupportsPrompt(String path) =>
     !path.toLowerCase().contains('parakeet-tdt');
+
+/// Может ли выбранная модель работать в режиме потоковой диктовки реального времени.
+///
+/// Нативный WebSocket `/v1/realtime` поддерживают потоковые cache-aware модели NeMo
+/// (Nemotron Streaming). Whisper.cpp и офлайн-модели NeMo (например, Parakeet TDT)
+/// расшифровывают запись целиком после остановки.
+bool recognitionModelSupportsStreaming(String path) {
+  if (path.isEmpty) return false;
+  final lower = path.toLowerCase();
+  return engineForModel(path) == RecognitionEngine.nemoSpeechCpp &&
+      lower.contains('streaming');
+}

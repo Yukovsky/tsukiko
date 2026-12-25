@@ -1,4 +1,5 @@
 import 'package:equatable/equatable.dart';
+import '../../core/streaming_session.dart';
 import 'dictation_history.dart';
 
 /// Что делает диктовка прямо сейчас.
@@ -42,6 +43,13 @@ class DictationState extends Equatable {
     this.ownModel = false,
     this.models = const [],
     this.conversation = false,
+    this.streamingMode = false,
+    this.streamingSupported = false,
+    this.streamingOutput = StreamingOutputMode.overlay,
+    this.streamingWindowBehavior = StreamingWindowBehavior.pauseAndBuffer,
+    this.systemAudioCancellation = false,
+    this.streamingText = '',
+    this.streamingPaused = false,
   });
 
   final Phase phase;
@@ -102,6 +110,20 @@ class DictationState extends Equatable {
   /// в очередь главного окна с разметкой голосов, а не вставляется.
   final bool conversation;
 
+  /// Потоковая диктовка: включена ли настройка и поддерживает ли её выбранная модель.
+  final bool streamingMode;
+  final bool streamingSupported;
+  final StreamingOutputMode streamingOutput;
+  final StreamingWindowBehavior streamingWindowBehavior;
+
+  /// Вычитание системного аудио Mac (эхоподавление).
+  final bool systemAudioCancellation;
+
+  /// Текущий живой текст во время потоковой диктовки и флаг паузы при смене окна.
+  final String streamingText;
+  final bool streamingPaused;
+
+  bool get streamingActive => streamingMode && streamingSupported;
   bool get hasModels => models.isNotEmpty;
   bool get recording => phase == Phase.recording;
 
@@ -131,6 +153,13 @@ class DictationState extends Equatable {
     bool? ownModel,
     List<String>? models,
     bool? conversation,
+    bool? streamingMode,
+    bool? streamingSupported,
+    StreamingOutputMode? streamingOutput,
+    StreamingWindowBehavior? streamingWindowBehavior,
+    bool? systemAudioCancellation,
+    String? streamingText,
+    bool? streamingPaused,
     // Обнулять поля через copyWith иначе нечем: `null` в именованном
     // параметре не отличить от «не передали».
     bool clearFailure = false,
@@ -170,6 +199,15 @@ class DictationState extends Equatable {
     ownModel: ownModel ?? this.ownModel,
     models: models ?? this.models,
     conversation: conversation ?? this.conversation,
+    streamingMode: streamingMode ?? this.streamingMode,
+    streamingSupported: streamingSupported ?? this.streamingSupported,
+    streamingOutput: streamingOutput ?? this.streamingOutput,
+    streamingWindowBehavior:
+        streamingWindowBehavior ?? this.streamingWindowBehavior,
+    systemAudioCancellation:
+        systemAudioCancellation ?? this.systemAudioCancellation,
+    streamingText: streamingText ?? this.streamingText,
+    streamingPaused: streamingPaused ?? this.streamingPaused,
   );
 
   @override
@@ -199,5 +237,12 @@ class DictationState extends Equatable {
     ownModel,
     models,
     conversation,
+    streamingMode,
+    streamingSupported,
+    streamingOutput,
+    streamingWindowBehavior,
+    systemAudioCancellation,
+    streamingText,
+    streamingPaused,
   ];
 }

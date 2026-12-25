@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:collection';
+import 'dart:typed_data';
 import 'dart:ui' show IsolateNameServer;
 
 import 'package:bloc/bloc.dart';
@@ -15,6 +16,7 @@ import 'enter_mark.dart';
 import '../../core/library.dart';
 import '../../core/models.dart';
 import '../../core/recognition.dart';
+import '../../core/streaming_session.dart';
 import '../../core/whisper.dart';
 import '../../platform/os.dart';
 import '../../platform/paste_check.dart';
@@ -70,6 +72,7 @@ class DictationCubit extends Cubit<DictationState> {
     List<DictationEntry>? initialHistory,
     Future<void> Function(List<DictationEntry>)? historyWriter,
     Future<Update?> Function()? checkUpdate,
+    this.streamingSessionFactory,
   }) : super(_initialState(initialHistory)) {
     _writeHistory = historyWriter ?? _storeHistory;
     _server =
@@ -88,9 +91,34 @@ class DictationCubit extends Cubit<DictationState> {
         'abort' => abortTranscription(),
         'clearQueue' => clearPending(),
         'record' => start(),
+        'copy' => _copyStreamingText(),
         _ => stop(),
       },
     );
+    bridge.pasteTargets.listen((target) {
+      if (_streamTarget != null && _streamTarget!.id == target.id) {
+        _streamTarget = target;
+        if (_streamPaused) {
+          _streamPaused = false;
+          _emit(state.copyWith(streamingPaused: false));
+          unawaited(_flushBufferedStreamingText());
+          unawaited(_showActivity());
+        }
+        return;
+      }
+      for (final job in [?_active, ..._pending]) {
+        if (job.target == target.id && !job.delivering && !job.aborted) {
+          job.field = target.field;
+          job.fieldHint = showFieldHint(
+            target.field,
+            warn: _settings.warnNoField,
+            hasTarget: true,
+          );
+          unawaited(_showActivity());
+          break;
+        }
+      }
+    });
     bridge.hudModes.listen((value) {
       final settings = DictationSettings.load();
       settings.indicatorMode = IndicatorMode.fromValue(value);
@@ -151,6 +179,24 @@ class DictationCubit extends Cubit<DictationState> {
   bool _calibrating = false;
   String? _lastDiagnosticsPath;
 
+  final RealtimeTranscriptionSession Function({
+    required int port,
+    required bool punctuate,
+    required String prompt,
+  })?
+  streamingSessionFactory;
+
+  RealtimeTranscriptionSession? _streamSession;
+  StreamSubscription<Uint8List>? _audioChunkSub;
+  StreamSubscription<StreamingTranscriptUpdate>? _streamUpdateSub;
+  final List<Uint8List> _pendingPcmBeforeSession = [];
+  final StreamingDeltaTracker _streamTracker = StreamingDeltaTracker();
+  MarkedTarget? _streamTarget;
+  bool _streamRecording = false;
+  bool _streamPaused = false;
+  String _streamText = '';
+  Future<void> _streamTypeChain = Future<void>.value();
+
   Future<Map<String, dynamic>> _handleWakeDiagnostics(
     Map<String, dynamic> request,
   ) async {
@@ -166,10 +212,7 @@ class DictationCubit extends Cubit<DictationState> {
         if (!_settings.wakeWordEnabled || _calibrating) {
           return {'recording': false, 'error': 'wake_disabled'};
         }
-        if (!(SpeakerProfile.load()?.hasPersonalKeywordsFor(
-              _settings.wakeWord,
-              _settings.closeWord,
-            ) ??
+        if (!(SpeakerProfile.load()?.hasWakeTemplatesFor(_settings.wakeWord) ??
             false)) {
           return {'recording': false, 'error': 'profile'};
         }
@@ -280,8 +323,24 @@ class DictationCubit extends Cubit<DictationState> {
         processing: _active != null,
         mode: _settings.indicatorMode,
         enter: _enterShown,
-        fieldHint: !state.recording && (_active?.fieldHint ?? false),
+        fieldHint: !state.recording && (_activityJob?.fieldHint ?? false),
+        target: state.recording && _streamRecording
+            ? _streamTarget?.id
+            : !state.recording && !(_activityJob?.delivering ?? false)
+            ? _activityJob?.target
+            : null,
+        field: _activityJob?.field ?? FieldState.unknown,
+        streaming: state.recording && _streamRecording,
+        streamingOverlay:
+            state.recording &&
+            _streamRecording &&
+            _settings.streamingOutput == StreamingOutputMode.overlay,
+        streamingPaused: state.recording && _streamRecording && _streamPaused,
+        streamingText: state.recording && _streamRecording ? _streamText : '',
       );
+
+  _DictationJob? get _activityJob =>
+      _active ?? (_pending.isEmpty ? null : _pending.first);
 
   /// Значок «⏎» на плашке: пометка у идущей записи, а когда записи нет — у
   /// последнего недоставленного задания.
@@ -370,13 +429,19 @@ class DictationCubit extends Cubit<DictationState> {
         (app[vocabularyDictationEnabledSetting] as bool?) ??
         (app[dictationCommandsEnabledSetting] as bool?) ??
         true;
+    final chosenModel = _settings.model.isNotEmpty ? _settings.model : queueModel;
     return from.copyWith(
       enabled: _settings.enabled,
       holdLabel: _settings.hold.label,
       toggleLabel: _settings.toggle.label,
       ownModel: _settings.model.isNotEmpty,
-      chosenModel: _settings.model.isNotEmpty ? _settings.model : queueModel,
+      chosenModel: chosenModel,
       models: _models,
+      streamingMode: _settings.streamingMode,
+      streamingSupported: recognitionModelSupportsStreaming(chosenModel),
+      streamingOutput: _settings.streamingOutput,
+      streamingWindowBehavior: _settings.streamingWindowBehavior,
+      systemAudioCancellation: _settings.systemAudioCancellation,
     );
   }
 
@@ -428,6 +493,9 @@ class DictationCubit extends Cubit<DictationState> {
         send: _settings.send,
       );
     }
+    unawaited(
+      bridge.prewarmAudio(echoCancellation: _settings.systemAudioCancellation),
+    );
     _emit(_withSnapshots(state));
     await _checkPermission();
     if (_settings.wakeWordEnabled && !_calibrating) {
@@ -675,15 +743,33 @@ class DictationCubit extends Cubit<DictationState> {
     // подъём WASAPI занимает заметное время; прежде всё это время панель
     // молчала и казалось, что хоткей не сработал. Запуск микрофона всё ещё
     // ждём ниже, но состояние и HUD показываем сразу.
+    final useStreaming =
+        _settings.streamingMode &&
+        recognitionModelSupportsStreaming(_options.model);
+    _streamRecording = useStreaming;
+    _streamPaused = false;
+    _streamText = '';
+    _streamTracker.reset();
+    _pendingPcmBeforeSession.clear();
     _startedAt = DateTime.now();
-    Log.info('Dictation', 'Recording started (model: ${_options.model})');
+    Log.info(
+      'Dictation',
+      'Recording started (model: ${_options.model}, streaming: $useStreaming, aec: ${_settings.systemAudioCancellation})',
+    );
     _emit(
       state.copyWith(
         phase: Phase.recording,
         elapsed: Duration.zero,
+        streamingText: '',
+        streamingPaused: false,
         clearFailure: true,
       ),
     );
+    if (useStreaming && _settings.insert) {
+      _streamTarget = await bridge.markTarget(probe: false);
+    } else {
+      _streamTarget = null;
+    }
     unawaited(_showActivity());
     _syncMeter();
     _wakeWordService?.notifyRecordingStarted(startedByVoice: startedByVoice);
@@ -711,20 +797,32 @@ class DictationCubit extends Cubit<DictationState> {
     }();
     unawaited(_bringingUp);
 
+    if (useStreaming) {
+      _audioChunkSub?.cancel();
+      _audioChunkSub = bridge.audioChunks.listen(_onStreamingAudioChunk);
+      unawaited(_startStreamingSession(_options));
+    }
+
     String? path;
     try {
-      path = await bridge.startRecording();
+      path = await bridge.startRecording(
+        echoCancellation: _settings.systemAudioCancellation,
+        streamPcm: useStreaming,
+      );
     } catch (e, st) {
       Log.error('Dictation', 'Microphone failed', e, st);
     }
     if (path == null || path.isEmpty) {
       Log.error('Dictation', 'Recording failed to start');
+      await _teardownStreamingSession(cancelSocket: true);
       _stopMeter();
       _server.release();
       _wakeWordService?.notifyRecordingStopped();
       _emit(
         state.copyWith(
           phase: _restingPhase,
+          streamingText: '',
+          streamingPaused: false,
           failure: currentL10n().errorRecordingStart,
         ),
       );
@@ -734,26 +832,193 @@ class DictationCubit extends Cubit<DictationState> {
     _wav = path;
   }
 
-  Future<void> stop() async {
+  void _onStreamingAudioChunk(Uint8List chunk) {
+    if (!_streamRecording) return;
+    final session = _streamSession;
+    if (session != null) {
+      session.addPcm(chunk);
+    } else if (_pendingPcmBeforeSession.length < 150) {
+      _pendingPcmBeforeSession.add(chunk);
+    }
+  }
+
+  Future<void> _startStreamingSession(RunOptions options) async {
+    try {
+      if (_bringingUp != null) await _bringingUp;
+      if (!_streamRecording || isClosed) return;
+      await _server.ready;
+      if (!await _server.waitReady() || !_streamRecording || isClosed) return;
+
+      final factory = streamingSessionFactory;
+      final session = factory != null
+          ? factory(
+              port: _server.port,
+              punctuate: options.punctuate,
+              prompt: options.effectivePrompt,
+            )
+          : RealtimeTranscriptionSession(
+              port: _server.port,
+              punctuate: options.punctuate,
+              prompt: recognitionModelSupportsPrompt(options.model)
+                  ? options.effectivePrompt
+                  : '',
+            );
+      final connected = await session.connect();
+      if (!connected || !_streamRecording || isClosed) {
+        await session.cancel();
+        return;
+      }
+      _streamSession = session;
+      for (final chunk in _pendingPcmBeforeSession) {
+        session.addPcm(chunk);
+      }
+      _pendingPcmBeforeSession.clear();
+
+      _streamUpdateSub?.cancel();
+      _streamUpdateSub = session.updates.listen(_onStreamingUpdate);
+    } catch (e, st) {
+      Log.error('Streaming', 'Failed to start streaming session: $e', e, st);
+    }
+  }
+
+  String _applyStreamingVocabulary(String text) {
+    if (!_commandsEnabled || _vocabulary.isEmpty || text.isEmpty) return text;
+    return applyVocabularyReplacements(text, _vocabulary).text;
+  }
+
+  Future<void> _copyStreamingText() async {
+    final text = _streamText.trim();
+    if (text.isEmpty) return;
+    await _copyResult(text);
+  }
+
+  void _onStreamingUpdate(StreamingTranscriptUpdate update) {
+    if (!_streamRecording || isClosed) return;
+    final displayText = _applyStreamingVocabulary(update.fullText);
+    _streamText = displayText;
+    _emit(state.copyWith(streamingText: _streamText));
+    unawaited(_showActivity());
+
+    if (_settings.insert &&
+        _settings.streamingOutput == StreamingOutputMode.liveTyping) {
+      // В liveTyping печатаем и финализированные сегменты, и завершённые слова из
+      // потоковых дельт (до последнего пробела), уже с заменами из словаря.
+      final readyRaw = update.committed.isNotEmpty && update.partial.isEmpty
+          ? _applyStreamingVocabulary(update.committed)
+          : StreamingDeltaTracker.stableWordPrefix(displayText);
+      final delta = _streamTracker.nextUnsent(readyRaw);
+      if (delta.isNotEmpty) {
+        final toSend =
+            (_streamTracker.hasEmitted || _streamTracker.hasBuffered) &&
+                !delta.startsWith(' ') &&
+                !_streamTracker.emitted.endsWith(' ') &&
+                !_streamTracker.buffered.endsWith(' ')
+            ? ' $delta'
+            : delta;
+        _streamTypeChain = _streamTypeChain.then(
+          (_) => _emitLiveStreamingDelta(toSend),
+        );
+      }
+    }
+  }
+
+  Future<void> _emitLiveStreamingDelta(String delta) async {
+    if (!_streamRecording || isClosed || delta.isEmpty) return;
+    final requireTarget =
+        _settings.streamingWindowBehavior ==
+        StreamingWindowBehavior.pauseAndBuffer;
+    // Сначала пробуем допечатать накопленный буфер, если окно вернулось.
+    final buffered = _streamTracker.hasBuffered
+        ? _streamTracker.takeBuffered()
+        : '';
+    final payload = '$buffered$delta';
+    final outcome = await bridge.typeStreamingText(
+      payload,
+      target: _streamTarget?.id,
+      requireTarget: requireTarget,
+    );
+    if (outcome == PasteOutcome.pasted) {
+      _streamTracker.markEmitted(payload);
+      if (_streamPaused) {
+        _streamPaused = false;
+        _emit(state.copyWith(streamingPaused: false));
+        unawaited(_showActivity());
+      }
+    } else if (outcome == PasteOutcome.focusLost) {
+      _streamTracker.enqueueBuffer(payload);
+      if (!_streamPaused) {
+        _streamPaused = true;
+        _emit(state.copyWith(streamingPaused: true));
+        unawaited(_showActivity());
+      }
+    } else {
+      _streamTracker.enqueueBuffer(payload);
+    }
+  }
+
+  Future<void> _flushBufferedStreamingText() async {
+    if (!_streamRecording || !_streamTracker.hasBuffered) return;
+    final payload = _streamTracker.takeBuffered();
+    if (payload.isEmpty) return;
+    await _emitLiveStreamingDelta(payload);
+  }
+
+  Future<void> _teardownStreamingSession({required bool cancelSocket}) async {
+    _streamRecording = false;
+    _streamPaused = false;
+    _streamText = '';
+    _pendingPcmBeforeSession.clear();
+    await _audioChunkSub?.cancel();
+    _audioChunkSub = null;
+    await _streamUpdateSub?.cancel();
+    _streamUpdateSub = null;
+    final session = _streamSession;
+    _streamSession = null;
+    if (cancelSocket && session != null) {
+      await session.cancel();
+    }
+    final targetId = _streamTarget?.id;
+    _streamTarget = null;
+    await bridge.forgetTarget(targetId);
+  }
+
+  Future<void> stop() => _stop();
+
+  Future<void> _stop({
+    List<String> spokenCompletion = const [],
+    bool send = false,
+  }) async {
     if (_startingRecording != null) {
-      _finishAfterStart ??= stop;
+      _finishAfterStart ??= () =>
+          _stop(spokenCompletion: spokenCompletion, send: send);
       return;
     }
     if (_finishingRecording != null || !state.recording) return;
     if (state.conversation) return stopConversation();
     final finished = Completer<void>();
     _finishingRecording = finished.future;
+    if (_streamRecording) {
+      await _stopStreaming(
+        finished: finished,
+        spokenCompletion: spokenCompletion,
+        send: send,
+      );
+      return;
+    }
     _DictationJob? job;
+    MarkedTarget? marked;
     try {
       _wakeWordService?.notifyRecordingStopped();
       _stopMeter();
+      // Цель фиксируем до ожидания остановки микрофона: пользователь уже
+      // может переключиться, пока родная сторона дописывает файл.
+      final returnToTarget = _settings.returnToTarget;
+      marked = _settings.insert && returnToTarget
+          ? await bridge.markTarget(probe: _settings.warnNoField)
+          : null;
       final path = await bridge.stopRecording() ?? _wav;
       _wav = null;
       if (path != null && path.isNotEmpty) {
-        // Место для текста запоминаем сейчас, пока человек ещё в нём.
-        final marked = _settings.insert && _settings.returnToTarget
-            ? await bridge.markTarget(probe: _settings.warnNoField)
-            : null;
         job = _DictationJob(
           path,
           _options,
@@ -765,11 +1030,13 @@ class DictationCubit extends Cubit<DictationState> {
           ownVoiceOnly: _settings.ownVoiceOnly,
           ownVoiceThreshold: _settings.ownVoiceThreshold,
           target: marked?.id,
+          returnToTarget: returnToTarget,
           enterWord: effectiveEnterWord(
             _settings.enterWord,
             _settings.wakeWord,
             _settings.closeWord,
           ),
+          field: marked?.field ?? FieldState.unknown,
           fieldHint: showFieldHint(
             marked?.field ?? FieldState.unknown,
             warn: _settings.warnNoField,
@@ -779,7 +1046,7 @@ class DictationCubit extends Cubit<DictationState> {
         // Enter остаётся только у последнего задания — решаем здесь, в миг
         // постановки в очередь, а не при начале записи.
         clearEnterBefore([?_active, ..._pending]);
-        job.enter = _recordEnter && _settings.insert;
+        job.enter = (_recordEnter || send) && job.insert;
         _pending.add(job);
       }
       _emit(state.copyWith(phase: _restingPhase));
@@ -802,11 +1069,214 @@ class DictationCubit extends Cubit<DictationState> {
       );
       unawaited(_showActivity(HudState.failed));
     } finally {
+      if (job == null) await bridge.forgetTarget(marked?.id);
       _finishingRecording = null;
       finished.complete();
     }
     // Callers may await this particular result; the microphone is already free.
     await job?.done.future;
+  }
+
+  Future<void> _stopStreaming({
+    required Completer<void> finished,
+    required List<String> spokenCompletion,
+    required bool send,
+  }) async {
+    final session = _streamSession;
+    final target = _streamTarget;
+    final sendEnter = (_recordEnter || send) && _settings.insert;
+    final insertEnabled = _settings.insert;
+    final keepClipboard = _settings.keepClipboard;
+    final returnToTarget = _settings.returnToTarget;
+    final outputMode = _settings.streamingOutput;
+    final commandsEnabled = _commandsEnabled;
+    final vocabulary = List.of(_vocabulary);
+
+    _streamRecording = false;
+    await _audioChunkSub?.cancel();
+    _audioChunkSub = null;
+    await _streamUpdateSub?.cancel();
+    _streamUpdateSub = null;
+    _streamSession = null;
+    _streamTarget = null;
+
+    var ok = false;
+    var silent = false;
+    String? failure;
+    try {
+      _wakeWordService?.notifyRecordingStopped();
+      _stopMeter();
+      final path = await bridge.stopRecording() ?? _wav;
+      _wav = null;
+
+      await _streamTypeChain;
+
+      String raw = '';
+      if (session != null) {
+        raw = await session.finish();
+      }
+      final hadStreamError = session == null || session.lastError != null;
+      if (raw.trim().isEmpty &&
+          hadStreamError &&
+          path != null &&
+          path.isNotEmpty &&
+          wavHasAudio(path)) {
+        // Если WebSocket не успел подняться или оборвался — бесшовно
+        // подхватываем сохранённый WAV через обычный движок, ничего не теряя.
+        Log.warn('Streaming', 'Streaming produced no text; falling back to batch WAV');
+        final job = _DictationJob(
+          path,
+          _options,
+          _settings.closeWord,
+          insertEnabled,
+          keepClipboard,
+          commandsEnabled,
+          vocabulary,
+          ownVoiceOnly: _settings.ownVoiceOnly,
+          ownVoiceThreshold: _settings.ownVoiceThreshold,
+          target: target?.id,
+          returnToTarget: returnToTarget,
+          enterWord: effectiveEnterWord(
+            _settings.enterWord,
+            _settings.wakeWord,
+            _settings.closeWord,
+          ),
+          field: target?.field ?? FieldState.unknown,
+          fieldHint: false,
+        )..enter = sendEnter;
+        _pending.add(job);
+        _emit(
+          state.copyWith(
+            phase: _restingPhase,
+            streamingText: '',
+            streamingPaused: false,
+          ),
+        );
+        _syncQueue();
+        unawaited(_showActivity());
+        _worker ??= _drain();
+        _finishingRecording = null;
+        finished.complete();
+        await job.done.future;
+        return;
+      }
+
+      _discard(path);
+      var text = tidyDictated(raw);
+      if (_settings.closeWord.trim().isNotEmpty) {
+        text = stripTrailingCloseWord(text, _settings.closeWord);
+      }
+      final enterWord = effectiveEnterWord(
+        _settings.enterWord,
+        _settings.wakeWord,
+        _settings.closeWord,
+      );
+      final (restAfterEnter, enterSpoken) = takeTrailingEnterWord(
+        text,
+        enterWord,
+      );
+      var shouldSendEnter = sendEnter;
+      if (enterSpoken) {
+        text = restAfterEnter;
+        if (insertEnabled) shouldSendEnter = true;
+      }
+      if (commandsEnabled && text.isNotEmpty) {
+        text = applyVocabularyReplacements(text, vocabulary).text;
+      }
+
+      if (text.isEmpty) {
+        silent = true;
+        failure = currentL10n().errorSilentRecording;
+      } else {
+        _remember(text);
+        if (!insertEnabled) {
+          await _copyResult(text);
+          ok = true;
+        } else if (outputMode == StreamingOutputMode.liveTyping &&
+            _streamTracker.hasEmitted) {
+          final remaining = _streamTracker.remainingForFinal(text);
+          if (remaining.isEmpty) {
+            ok = true;
+          } else {
+            final outcome = await bridge.insertChecked(
+              remaining,
+              target: target?.id,
+              requireTarget: returnToTarget,
+            );
+            ok = outcome == PasteOutcome.pasted;
+            if (!ok) {
+              await _copyResult(text);
+              failure = outcome == PasteOutcome.focusLost
+                  ? currentL10n().insertNoField
+                  : currentL10n().insertFailed(os.accessibilityName);
+            }
+          }
+          if (ok && keepClipboard) await _copyResult(text);
+          if (ok && shouldSendEnter && !isClosed) {
+            await Future<void>.delayed(_enterPause);
+            if (!isClosed && !await bridge.pressReturn()) {
+              await _copyResult(text);
+              failure = currentL10n().insertNotSent;
+              ok = false;
+            }
+          }
+        } else {
+          // Режим «Плавающая подложка» или ничего ещё не напечаталось: вставляем целиком.
+          final outcome = await bridge.insertChecked(
+            text,
+            target: target?.id,
+            requireTarget: returnToTarget,
+          );
+          ok = outcome == PasteOutcome.pasted;
+          if (ok && keepClipboard) await _copyResult(text);
+          if (ok && shouldSendEnter && !isClosed) {
+            await Future<void>.delayed(_enterPause);
+            if (!isClosed && !await bridge.pressReturn()) {
+              await _copyResult(text);
+              failure = currentL10n().insertNotSent;
+              ok = false;
+            }
+          }
+          if (!ok && failure == null) {
+            await _copyResult(text);
+            failure = outcome == PasteOutcome.focusLost
+                ? currentL10n().insertNoField
+                : currentL10n().insertFailed(os.accessibilityName);
+          }
+        }
+      }
+    } catch (e, st) {
+      Log.error('Streaming', 'Stopping streaming failed: $e', e, st);
+      failure = currentL10n().errorRecordingStart;
+    } finally {
+      _streamTracker.reset();
+      _streamPaused = false;
+      _streamText = '';
+      _pendingPcmBeforeSession.clear();
+      await bridge.forgetTarget(target?.id);
+      _server.release();
+      if (!isClosed) {
+        _emit(
+          state.copyWith(
+            phase: _restingPhase,
+            streamingText: '',
+            streamingPaused: false,
+            failure: failure,
+            clearFailure: failure == null,
+          ),
+        );
+      }
+      _finishingRecording = null;
+      finished.complete();
+      final outcome = ok
+          ? HudState.done
+          : silent
+          ? HudState.silent
+          : failure != null
+          ? HudState.copied
+          : HudState.hidden;
+      unawaited(_showActivity(outcome));
+    }
   }
 
   Future<void> _drain() async {
@@ -818,6 +1288,7 @@ class DictationCubit extends Cubit<DictationState> {
         try {
           await _transcribeJob(job);
         } finally {
+          await bridge.forgetTarget(job.target);
           _active = null;
           _syncQueue();
           job.done.complete();
@@ -931,6 +1402,7 @@ class DictationCubit extends Cubit<DictationState> {
               final outcome = await bridge.insertChecked(
                 text,
                 target: job.target,
+                requireTarget: job.returnToTarget,
               );
               ok = outcome == PasteOutcome.pasted;
               // Родная сторона вернёт прежний буфер через 1,5 с, но только
@@ -942,10 +1414,14 @@ class DictationCubit extends Cubit<DictationState> {
               if (ok && job.enter && !job.aborted) {
                 await Future<void>.delayed(_enterPause);
                 if (job.enter && !job.aborted && !isClosed) {
-                  await bridge.pressReturn();
+                  if (!await bridge.pressReturn()) {
+                    await _copyResult(text);
+                    failure = currentL10n().insertNotSent;
+                    ok = false;
+                  }
                 }
               }
-              if (!ok) {
+              if (!ok && failure == null) {
                 // Вставка не состоялась: либо отозван «Универсальный доступ»,
                 // либо курсор не в поле и ⌘V вслепую слать не стали. Текст
                 // уже распознан, терять его нельзя: кладём в буфер ПОСЛЕДНИМ
@@ -1011,7 +1487,12 @@ class DictationCubit extends Cubit<DictationState> {
       processing: _pending.isNotEmpty,
       mode: _settings.indicatorMode,
       enter: _enterShown,
-      fieldHint: !state.recording && _pending.isNotEmpty && _pending.first.fieldHint,
+      fieldHint:
+          !state.recording && _pending.isNotEmpty && _pending.first.fieldHint,
+      target: !state.recording && _pending.isNotEmpty
+          ? _pending.first.target
+          : null,
+      field: _pending.isNotEmpty ? _pending.first.field : FieldState.unknown,
     );
   }
 
@@ -1153,12 +1634,22 @@ class DictationCubit extends Cubit<DictationState> {
     try {
       _wakeWordService?.notifyRecordingStopped();
       _stopMeter();
+      if (_streamRecording || _streamSession != null) {
+        await _teardownStreamingSession(cancelSocket: true);
+      }
       _discard(await bridge.stopRecording() ?? _wav);
       _wav = null;
     } finally {
       // Разговор модель диктовки не арендует — возвращать нечего.
       if (!conversation) _server.release();
-      _emit(state.copyWith(phase: _restingPhase, conversation: false));
+      _emit(
+        state.copyWith(
+          phase: _restingPhase,
+          conversation: false,
+          streamingText: '',
+          streamingPaused: false,
+        ),
+      );
       _finishingRecording = null;
       finished.complete();
       unawaited(_showActivity());
@@ -1180,8 +1671,10 @@ class DictationCubit extends Cubit<DictationState> {
 
   /// Waiting recordings are preserved in the recovery library.
   Future<void> clearPending() async {
-    while (_pending.isNotEmpty) {
-      final job = _pending.removeFirst();
+    final pending = _pending.toList();
+    _pending.clear();
+    for (final job in pending) {
+      await bridge.forgetTarget(job.target);
       final saved = rescueRecording(job.path) ?? job.path;
       _emit(
         state.copyWith(
@@ -1256,6 +1749,23 @@ class DictationCubit extends Cubit<DictationState> {
       }();
       unawaited(_bringingUp);
     }
+  }
+
+  /// Переключить потоковый режим прямо из панели строки меню.
+  void setStreamingMode(bool enabled) {
+    _settings.streamingMode = enabled;
+    _settings.save();
+    _emit(_withSnapshots(state));
+    unawaited(bridge.settingsChanged());
+  }
+
+  /// Переключить вычитание системного аудио Mac прямо из панели строки меню.
+  void setSystemAudioCancellation(bool enabled) {
+    _settings.systemAudioCancellation = enabled;
+    _settings.save();
+    _emit(_withSnapshots(state));
+    unawaited(bridge.prewarmAudio(echoCancellation: enabled));
+    unawaited(bridge.settingsChanged());
   }
 
   void setModel(String path) {
@@ -1518,8 +2028,10 @@ class _DictationJob extends EnterMark {
     this.ownVoiceOnly = false,
     this.ownVoiceThreshold = ownVoiceDefaultThreshold,
     this.target,
-    this.fieldHint = false,
+    this.returnToTarget = false,
     this.enterWord = '',
+    this.field = FieldState.unknown,
+    this.fieldHint = false,
   });
   final String path;
 
@@ -1528,13 +2040,13 @@ class _DictationJob extends EnterMark {
   final int? target;
 
   /// На плашке горит «Поставьте курсор в поле», пока идёт расшифровка.
-  final bool fieldHint;
+  bool fieldHint;
+  FieldState field;
+  final bool returnToTarget;
   final bool ownVoiceOnly;
   final double ownVoiceThreshold;
   final RunOptions options;
   final String closeWord;
-
-  /// Допустимое слово «с Enter» (пусто — выключено).
   final String enterWord;
   final bool insert, keepClipboard, commandsEnabled;
   final List<VocabularyItem> vocabulary;

@@ -72,5 +72,28 @@ int main() {
   assert(draft.x == before.x && draft.y == before.y && draft.scale == before.scale);
   draft = HudPlacement(); // Reset restores default alignment and scale.
   assert(!draft.positioned && draft.scale == 1);
+
+  // Corner-pinning regression tests: all 4 corners must stay flush across
+  // recording (372x52), queue (420x52), streaming overlay (440x148), and timer (92x34).
+  struct CornerCase { double x, y; bool right, bottom; };
+  const CornerCase corners[] = {
+    {1.0, 1.0, true, true},   // bottom-right
+    {0.0, 1.0, false, true},  // bottom-left
+    {1.0, 0.0, true, false},  // top-right
+    {0.0, 0.0, false, false}, // top-left
+  };
+  const double sizes[][2] = {{420, 52}, {372, 52}, {440, 148}, {92, 34}, {372, 52}};
+  for (const auto& c : corners) {
+    HudPlacement p;
+    p.positioned = true;
+    p.x = c.x;
+    p.y = c.y;
+    for (const auto& s : sizes) {
+      auto o = p.Origin(work, s[0], s[1]);
+      const double expected_x = c.right ? (work.left + work.width - s[0]) : work.left;
+      const double expected_y = c.bottom ? (work.top + work.height - s[1]) : work.top;
+      assert(near(o.x, expected_x) && near(o.y, expected_y));
+    }
+  }
   std::cout << "Windows HUD geometry: all checks passed\n";
 }

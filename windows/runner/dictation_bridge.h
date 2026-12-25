@@ -18,6 +18,9 @@
 #include <set>
 #include <thread>
 #include <functional>
+#include <mutex>
+
+#include "echo_canceller.h"
 
 struct ma_context;
 
@@ -70,6 +73,9 @@ class DictationBridge {
   /// нельзя: панель и поповер опрашивают уровень с разной частотой.
   void PushAudioFrames(const int16_t* samples, uint32_t frames,
                        uint32_t sample_rate);
+  void PushLoopbackFrames(const int16_t* samples, uint32_t frames);
+  void ProcessCapturedAudio(const int16_t* input, uint32_t frames,
+                            uint32_t sample_rate);
 
   /// Забыть комнату. Комната у каждой записи своя: с оценкой фона от
   /// прошлого раза индикатор первые секунды врал бы.
@@ -117,11 +123,14 @@ class DictationBridge {
   /// Flutter показывает кадры. Пока микрофон поднимался, панель записи
   /// не могла нарисоваться и висела серой плашкой, а остальные окна
   /// замирали. Файл и кодировщик готовятся сразу: это быстро.
-  void StartAudioRecording(std::function<void(const std::string&)> done);
+  void StartAudioRecording(std::function<void(const std::string&)> done,
+                           bool echo_cancellation = false,
+                           bool stream_pcm = false);
   std::string StopAudioRecording();
 
   struct MicStart {
     void* device = nullptr;
+    void* loopback_device = nullptr;
     bool ok = false;
     bool handled = false;
     std::function<void(const std::string&)> done;
@@ -137,6 +146,13 @@ class DictationBridge {
 
   // Вставка текста и буфер обмена
   bool PasteText(const std::string& text);
+  /// Потоковая печать короткого фрагмента через SendInput (KEYEVENTF_UNICODE)
+  /// без буфера обмена. Возвращает "pasted", "focus" или "failed".
+  std::string TypeStreamingText(const std::string& text,
+                                std::optional<int> target_id,
+                                bool require_target);
+  /// Переназначить сохранённую цель на текущее активное окно.
+  void RetargetPasteTarget(int target_id);
   /// Enter в то окно, куда только что вставили. False — окно уже другое
   /// или нажатие не дошло.
   bool PressReturn();
@@ -344,7 +360,14 @@ class DictationBridge {
 
   // Аудио запись
   void* ma_device_ = nullptr;
+  void* ma_loopback_device_ = nullptr;
   void* ma_encoder_ = nullptr;
+  EchoCanceller echo_canceller_;
+  std::atomic<bool> echo_cancellation_enabled_{false};
+  std::atomic<bool> stream_pcm_enabled_{false};
+  std::mutex pcm_mutex_;
+  std::vector<uint8_t> pcm_accumulator_;
+  void FlushPcmAccumulator();
   /// Первый блок звука уже записан. Короткое нажатие может отпуститься
   /// раньше первого вызова WASAPI; тогда перед закрытием устройства ждём
   /// этот сигнал и не оставляем один пустой WAV-заголовок.

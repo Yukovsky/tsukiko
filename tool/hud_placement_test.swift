@@ -19,6 +19,15 @@ struct HUDPlacementTests {
     assert(model.queueCount == 0)
     model.pending = 9; model.processing = true
     assert(model.queueCount == 9)
+    model.state = .transcribing
+    model.target = 41
+    assert(model.size.width == 508) // Queue badge and the destination action fit together.
+    model.pending = 0
+    assert(model.size.width == 460)
+    model.mode = .timer
+    assert(model.size.width == 122)
+    model.target = nil
+    assert(model.size.width == 92)
     var layout = HUDPlacement()
     let work = NSRect(x: -1920, y: -200, width: 1920, height: 1080)
     let size = NSSize(width: 372, height: 52)
@@ -87,6 +96,9 @@ struct HUDPlacementTests {
     hud.updateQueue(pending: 0, processing: true)
     assert(hud.previewFrame.width == 372)
     hud.transcribing()
+    let targetPanel = NSApp.windows.first { $0.isVisible && $0.frame.width == 372 && $0.frame.height == 52 }
+    assert(targetPanel != nil && !targetPanel!.canBecomeKey,
+           "Setting the destination must not take focus from its field")
     let singleCenter = NSPoint(x: hud.previewFrame.midX, y: hud.previewFrame.midY)
     hud.show() // A second recording has one dictation ahead of it.
     assert(hud.previewFrame.width == 420)
@@ -181,6 +193,47 @@ struct HUDPlacementTests {
     assert(!hud.isVisible && !statusActive, "Closing editor must never resurrect finished work")
     hud.show(); assert(hud.isVisible)
     hud.hide()
+
+    // Corner-pinning regression tests: indicator placed in any of the 4 corners
+    // must stay flush against that corner across all width/height/state/queue transitions.
+    let screen = NSScreen.main?.visibleFrame ?? work
+    let corners: [(name: String, x: Double, y: Double, expectRight: Bool, expectTop: Bool)] = [
+      ("bottom-right", 1.0, 1.0, true, false),
+      ("bottom-left", 0.0, 1.0, false, false),
+      ("top-right", 1.0, 0.0, true, true),
+      ("top-left", 0.0, 0.0, false, true),
+    ]
+    for c in corners {
+      defaults.set(["x": c.x, "y": c.y, "scale": 1.0], forKey: "dictationHUDPlacement")
+      let chud = makeHUD()
+      // 1. Editing preview (width 420) -> recording (372) -> transcribing with target (460)
+      //    -> transcribing with target + queue (508) -> done (372) -> timer (92 / 122) -> panel (372)
+      chud.configure(labels: [:])
+      chud.finishEditing(save: true)
+      chud.show()
+      let fRec = chud.previewFrame
+      assert(near(c.expectRight ? fRec.maxX : fRec.minX, c.expectRight ? screen.maxX : screen.minX),
+             "\(c.name) drifted horizontally on recording")
+      assert(near(c.expectTop ? fRec.maxY : fRec.minY, c.expectTop ? screen.maxY : screen.minY),
+             "\(c.name) drifted vertically on recording")
+      chud.updateQueue(pending: 1, processing: true, target: 7)
+      chud.transcribing()
+      let fTrans = chud.previewFrame
+      assert(near(fTrans.width, 508))
+      assert(near(c.expectRight ? fTrans.maxX : fTrans.minX, c.expectRight ? screen.maxX : screen.minX),
+             "\(c.name) drifted horizontally on transcribing+queue+target")
+      chud.updateQueue(pending: 0, processing: false, target: nil)
+      chud.finish()
+      let fDone = chud.previewFrame
+      assert(near(fDone.width, 372))
+      assert(near(c.expectRight ? fDone.maxX : fDone.minX, c.expectRight ? screen.maxX : screen.minX),
+             "\(c.name) drifted horizontally after shrinking back to 372")
+      chud.setMode("timer")
+      let fTimer = chud.previewFrame
+      assert(near(c.expectRight ? fTimer.maxX : fTimer.minX, c.expectRight ? screen.maxX : screen.minX),
+             "\(c.name) drifted horizontally in timer mode")
+      chud.hide()
+    }
     print("macOS HUD geometry: all checks passed")
   }
 }

@@ -335,5 +335,8 @@ class _FailingRecordingBridge extends NativeBridge {
   }
 
   @override
-  Future<String?> startRecording() async => null; // Имитируем сбой старта записи
+  Future<String?> startRecording({
+    bool echoCancellation = false,
+    bool streamPcm = false,
+  }) async => null; // Имитируем сбой старта записи
 }

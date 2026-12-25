@@ -150,6 +150,8 @@ class _PanelState extends State<_Panel> {
             _Live(s),
             _Notices(s),
             const _Divider(),
+            _Modes(s),
+            const _Divider(),
             _History(s),
             const _Divider(),
             _Model(s),
@@ -162,6 +164,108 @@ class _PanelState extends State<_Panel> {
       ),
     );
     return ground == null ? body : ColoredBox(color: ground, child: body);
+  }
+}
+
+/// Быстрые переключатели режимов диктовки: потоковый режим и вычитание звука Mac.
+class _Modes extends StatelessWidget {
+  const _Modes(this.s);
+  final DictationState s;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final cubit = context.read<DictationCubit>();
+    final supported = s.streamingSupported;
+    final modelName = s.chosenModel.isEmpty
+        ? '—'
+        : modelDisplayName(s.chosenModel);
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        Gap.edgeNarrow,
+        Gap.item,
+        Gap.edgeNarrow,
+        Gap.item,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      l10n.panelStreamingMode,
+                      style: Type.control.copyWith(
+                        color: supported
+                            ? null
+                            : Surface.secondaryText(context),
+                      ),
+                    ),
+                    const SizedBox(height: Gap.tight),
+                    Text(
+                      supported
+                          ? l10n.panelStreamingActiveHint
+                          : l10n.panelStreamingUnsupported(modelName),
+                      style: Type.caption.copyWith(
+                        color: supported
+                            ? Surface.secondaryText(context)
+                            : MacosColors.systemOrangeColor,
+                        height: 1.3,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: Gap.inner),
+              Opacity(
+                opacity: supported ? 1 : 0.45,
+                child: MacosSwitch(
+                  value: s.streamingActive,
+                  onChanged: supported && !s.recording
+                      ? cubit.setStreamingMode
+                      : null,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: Gap.item),
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      l10n.panelSystemAudioCancellation,
+                      style: Type.control,
+                    ),
+                    const SizedBox(height: Gap.tight),
+                    Text(
+                      l10n.panelSystemAudioCancellationHint,
+                      style: Type.caption.copyWith(
+                        color: Surface.secondaryText(context),
+                        height: 1.3,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: Gap.inner),
+              MacosSwitch(
+                value: s.systemAudioCancellation,
+                onChanged: s.recording
+                    ? null
+                    : cubit.setSystemAudioCancellation,
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
   }
 }
 
@@ -352,7 +456,22 @@ class _Live extends StatelessWidget {
             ],
           ),
           const SizedBox(height: Gap.item),
-          if (recording) _Meter(level: s.level) else _Keys(s),
+          if (recording) ...[
+            _Meter(level: s.level),
+            if (s.streamingText.isNotEmpty) ...[
+              const SizedBox(height: Gap.inner),
+              Text(
+                s.streamingText,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: Type.caption.copyWith(
+                  color: Surface.secondaryText(context),
+                  height: 1.35,
+                ),
+              ),
+            ],
+          ] else
+            _Keys(s),
           // Разговор — та же запись микрофоном, только по остановке звук
           // уходит в очередь с разметкой голосов, а не вставляется.
           if (s.conversation) ...[

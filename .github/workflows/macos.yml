@@ -53,6 +53,8 @@ jobs:
         run: |
           swiftc macos/Runner/RecordingHUD.swift tool/hud_placement_test.swift -o "$RUNNER_TEMP/hud-swift-test"
           "$RUNNER_TEMP/hud-swift-test"
+          swiftc macos/Runner/AudioCapture.swift tool/audio_capture_test.swift -o "$RUNNER_TEMP/audio-capture-test"
+          "$RUNNER_TEMP/audio-capture-test"
           cmake -S tool/native-tests -B build/native-tests
           cmake --build build/native-tests --config Release
           ctest --test-dir build/native-tests -C Release --output-on-failure

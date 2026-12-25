@@ -38,6 +38,9 @@
 // Микрофон поднялся (или нет) в своём потоке: lparam —
 // std::shared_ptr<DictationBridge::MicStart>*, владение у получателя.
 #define WM_TSUKIKO_MIC (WM_APP + 72)
+// Живая порция PCM16 16 кГц для потоковой диктовки: lparam —
+// std::vector<uint8_t>*, владение переходит к получателю.
+#define WM_TSUKIKO_AUDIO_CHUNK (WM_APP + 73)
 #define ID_PREWARM_TIMER 2004
 
 /// Метка на наших же событиях клавиатуры.
@@ -219,14 +222,14 @@ const char* ModifierName(int vk) {
 void AudioCaptureCallback(ma_device* pDevice, void* pOutput, const void* pInput, ma_uint32 frameCount) {
   auto* bridge = static_cast<DictationBridge*>(pDevice->pUserData);
   if (!bridge || !pInput) return;
+  bridge->ProcessCapturedAudio(static_cast<const int16_t*>(pInput), frameCount,
+                               pDevice->sampleRate);
+}
 
-  auto* encoder = static_cast<ma_encoder*>(bridge->GetEncoder());
-  if (encoder) {
-    ma_encoder_write_pcm_frames(encoder, pInput, frameCount, nullptr);
-  }
-
-  bridge->PushAudioFrames(static_cast<const int16_t*>(pInput), frameCount,
-                          pDevice->sampleRate);
+void AudioLoopbackCallback(ma_device* pDevice, void* pOutput, const void* pInput, ma_uint32 frameCount) {
+  auto* bridge = static_cast<DictationBridge*>(pDevice->pUserData);
+  if (!bridge || !pInput) return;
+  bridge->PushLoopbackFrames(static_cast<const int16_t*>(pInput), frameCount);
 }
 
 } // namespace
@@ -613,21 +616,68 @@ void DictationBridge::RegisterHandler(
       PostQuitMessage(0);
       result->Success();
     } else if (method == "record") {
+      bool echo_cancellation = false;
+      bool stream_pcm = false;
+      if (const auto* args = std::get_if<flutter::EncodableMap>(call.arguments())) {
+        echo_cancellation = BoolArgument(*args, "echoCancellation");
+        stream_pcm = BoolArgument(*args, "streamPcm");
+      }
       std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>> reply(
           result.release());
-      StartAudioRecording([reply](const std::string& path) {
-        // Пустая строка в Dart выглядит как настоящий путь. Из-за этого
-        // не поднявшийся микрофон отправлял в whisper файл с именем "",
-        // а человек получал ложное «запись сохранена» вместо причины.
-        if (path.empty()) {
-          reply->Success();
-        } else {
-          reply->Success(flutter::EncodableValue(path));
-        }
-      });
+      StartAudioRecording(
+          [reply](const std::string& path) {
+            // Пустая строка в Dart выглядит как настоящий путь. Из-за этого
+            // не поднявшийся микрофон отправлял в whisper файл с именем "",
+            // а человек получал ложное «запись сохранена» вместо причины.
+            if (path.empty()) {
+              reply->Success();
+            } else {
+              reply->Success(flutter::EncodableValue(path));
+            }
+          },
+          echo_cancellation, stream_pcm);
     } else if (method == "stopRecord") {
       std::string path = StopAudioRecording();
       result->Success(flutter::EncodableValue(path));
+    } else if (method == "typeText") {
+      const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+      if (args) {
+        std::string text;
+        auto textIt = args->find(flutter::EncodableValue("text"));
+        if (textIt != args->end()) {
+          if (const auto* t = std::get_if<std::string>(&textIt->second)) text = *t;
+        }
+        std::optional<int> target_id;
+        auto targetIt = args->find(flutter::EncodableValue("target"));
+        if (targetIt != args->end()) {
+          if (const auto* id = std::get_if<int32_t>(&targetIt->second)) target_id = *id;
+        }
+        bool require_target = true;
+        auto reqIt = args->find(flutter::EncodableValue("requireTarget"));
+        if (reqIt != args->end()) {
+          if (const auto* b = std::get_if<bool>(&reqIt->second)) require_target = *b;
+        }
+        const std::string outcome = TypeStreamingText(text, target_id, require_target);
+        if (outcome == "pasted") {
+          result->Success(flutter::EncodableValue(true));
+        } else if (outcome == "focus") {
+          result->Success(flutter::EncodableValue(std::string("focus")));
+        } else {
+          result->Success(flutter::EncodableValue(false));
+        }
+        return;
+      }
+      result->Success(flutter::EncodableValue(false));
+    } else if (method == "forgetTarget") {
+      if (const auto* args = std::get_if<flutter::EncodableMap>(call.arguments())) {
+        auto targetIt = args->find(flutter::EncodableValue("target"));
+        if (targetIt != args->end()) {
+          if (const auto* id = std::get_if<int32_t>(&targetIt->second)) {
+            paste_targets_.erase(*id);
+          }
+        }
+      }
+      result->Success();
     } else if (method == "level") {
       result->Success(flutter::EncodableValue(GetAudioLevel()));
     } else if (method == "micLive") {
@@ -668,15 +718,28 @@ void DictationBridge::RegisterHandler(
     } else if (method == "hud") {
       const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
       if (args) {
-        for (const auto* key : {"pending", "processing"}) {
+        for (const auto* key : {"pending", "processing", "streaming", "streamingOverlay", "streamingPaused", "streamingText", "target"}) {
           auto value = args->find(flutter::EncodableValue(key));
           if (value != args->end()) hud_queue_[flutter::EncodableValue(key)] = value->second;
+          else if (std::string(key) == "target") hud_queue_.erase(flutter::EncodableValue(key));
         }
         if (hud_channel_) hud_channel_->InvokeMethod("hudQueue",
             std::make_unique<flutter::EncodableValue>(hud_queue_));
         PrewarmHud();
         auto mode = args->find(flutter::EncodableValue("mode"));
         if (hud_ && mode != args->end()) if (const auto* value = std::get_if<std::string>(&mode->second)) hud_->SetMode(*value);
+        if (hud_) {
+          std::string stext;
+          auto stIt = args->find(flutter::EncodableValue("streamingText"));
+          if (stIt != args->end()) {
+            if (const auto* s = std::get_if<std::string>(&stIt->second)) stext = *s;
+          }
+          hud_->SetStreaming(
+              BoolArgument(*args, "streaming"),
+              BoolArgument(*args, "streamingOverlay"),
+              BoolArgument(*args, "streamingPaused"),
+              stext);
+        }
         SendHudLayout();
         auto it = args->find(flutter::EncodableValue("state"));
         if (it != args->end()) {
@@ -780,7 +843,14 @@ void DictationBridge::RegisterHandler(
       // Нажали кнопку на плавающей панели. Рисует её свой изолят, а
       // делает дело — диктовка: переправляем ей.
       if (const auto* action = std::get_if<std::string>(call.arguments())) {
-        if (panel_channel_) {
+        if (*action == "retarget") {
+          auto targetIt = hud_queue_.find(flutter::EncodableValue("target"));
+          if (targetIt != hud_queue_.end()) {
+            if (const auto* id = std::get_if<int32_t>(&targetIt->second)) {
+              RetargetPasteTarget(*id);
+            }
+          }
+        } else if (panel_channel_) {
           panel_channel_->InvokeMethod(
               "hud", std::make_unique<flutter::EncodableValue>(*action));
         }
@@ -1069,6 +1139,15 @@ bool DictationBridge::HandleWindowMessage(HWND hwnd, UINT message, WPARAM wparam
     std::unique_ptr<std::shared_ptr<MicStart>> start(
         reinterpret_cast<std::shared_ptr<MicStart>*>(lparam));
     if (start && *start) CompleteMicStart(*start);
+    return true;
+  }
+  if (message == WM_TSUKIKO_AUDIO_CHUNK) {
+    std::unique_ptr<std::vector<uint8_t>> chunk(
+        reinterpret_cast<std::vector<uint8_t>*>(lparam));
+    if (chunk && !chunk->empty() && DictationChannel()) {
+      DictationChannel()->InvokeMethod(
+          "audioChunk", std::make_unique<flutter::EncodableValue>(*chunk));
+    }
     return true;
   }
   if (message == WM_TSUKIKO_KEY) {
@@ -1731,10 +1810,20 @@ void DictationBridge::SendSystemWake() {
 // ── Аудио запись через miniaudio ──────────────────────────────────────────
 
 void DictationBridge::StartAudioRecording(
-    std::function<void(const std::string&)> done) {
+    std::function<void(const std::string&)> done,
+    bool echo_cancellation,
+    bool stream_pcm) {
   SettleMicStart();
   if (is_recording_) {
     StopAudioRecording();
+  }
+
+  echo_cancellation_enabled_.store(echo_cancellation);
+  stream_pcm_enabled_.store(stream_pcm);
+  echo_canceller_.Reset();
+  {
+    std::lock_guard<std::mutex> lock(pcm_mutex_);
+    pcm_accumulator_.clear();
   }
 
   wchar_t tempPath[MAX_PATH];
@@ -1772,7 +1861,7 @@ void DictationBridge::StartAudioRecording(
   mic_start_ = start;
   HWND notify = main_window_;
   ma_context* context = AudioContext();
-  mic_thread_ = std::thread([this, start, notify, context]() {
+  mic_thread_ = std::thread([this, start, notify, context, echo_cancellation]() {
     // У потока свой MTA на время запуска. Контекст общий и создан на
     // главном потоке: иначе свой контекст устройства при ma_device_uninit
     // (уже на главном) звал бы CoUninitialize без пары и снимал бы
@@ -1795,7 +1884,33 @@ void DictationBridge::StartAudioRecording(
       delete device;
       device = nullptr;
     }
+
+    // При включённом вычитании звука системы поднимаем WASAPI Loopback
+    // (захват системного вывода динамиков 16 кГц моно) как опорный сигнал
+    // для адаптивного NLMS-эхоподавителя.
+    ma_device* loopback = nullptr;
+    if (ok && echo_cancellation) {
+      loopback = new ma_device();
+      ma_device_config lbConfig = ma_device_config_init(ma_device_type_loopback);
+      lbConfig.capture.format = ma_format_s16;
+      lbConfig.capture.channels = 1;
+      lbConfig.sampleRate = 16000;
+      lbConfig.dataCallback = AudioLoopbackCallback;
+      lbConfig.pUserData = this;
+      if (ma_device_init(context, &lbConfig, loopback) == MA_SUCCESS) {
+        if (ma_device_start(loopback) != MA_SUCCESS) {
+          ma_device_uninit(loopback);
+          delete loopback;
+          loopback = nullptr;
+        }
+      } else {
+        delete loopback;
+        loopback = nullptr;
+      }
+    }
+
     start->device = device;
+    start->loopback_device = loopback;
     start->ok = ok;
     auto* message = new std::shared_ptr<MicStart>(start);
     if (!PostMessageW(notify, WM_TSUKIKO_MIC, 0,
@@ -1831,10 +1946,17 @@ void DictationBridge::CompleteMicStart(const std::shared_ptr<MicStart>& start) {
   auto done = std::move(start->done);
   if (start->ok) {
     ma_device_ = start->device;
+    ma_loopback_device_ = start->loopback_device;
     is_recording_ = true;
     ResetLevelMeter();
     if (done) done(current_record_path_);
     return;
+  }
+  if (start->loopback_device) {
+    auto* lb = static_cast<ma_device*>(start->loopback_device);
+    ma_device_stop(lb);
+    ma_device_uninit(lb);
+    delete lb;
   }
   if (ma_encoder_) {
     auto* encoder = static_cast<ma_encoder*>(ma_encoder_);
@@ -1857,6 +1979,13 @@ std::string DictationBridge::StopAudioRecording() {
   // физически исчезнувшего или зависшего микрофона.
   if (HANDLE ready = audio_ready_event_.load()) WaitForSingleObject(ready, 500);
   is_recording_ = false;
+  if (ma_loopback_device_) {
+    auto* lb = static_cast<ma_device*>(ma_loopback_device_);
+    ma_device_stop(lb);
+    ma_device_uninit(lb);
+    delete lb;
+    ma_loopback_device_ = nullptr;
+  }
   if (ma_device_) {
     auto* device = static_cast<ma_device*>(ma_device_);
     ma_device_stop(device);
@@ -1864,6 +1993,9 @@ std::string DictationBridge::StopAudioRecording() {
     delete device;
     ma_device_ = nullptr;
   }
+  FlushPcmAccumulator();
+  echo_cancellation_enabled_.store(false);
+  stream_pcm_enabled_.store(false);
   if (ma_encoder_) {
     auto* encoder = static_cast<ma_encoder*>(ma_encoder_);
     ma_encoder_uninit(encoder);
@@ -1891,6 +2023,76 @@ std::string DictationBridge::StopAudioRecording() {
 /// длительность порции известна точно (кадры делить на частоту), а
 /// опрашивают уровень панель и поповер с разной частотой — сглаживание
 /// по числу вызовов разъезжалось бы вместе с ней.
+void DictationBridge::PushLoopbackFrames(const int16_t* samples,
+                                         uint32_t frames) {
+  if (!samples || frames == 0 ||
+      !echo_cancellation_enabled_.load(std::memory_order_relaxed)) {
+    return;
+  }
+  echo_canceller_.PushReference(samples, frames);
+}
+
+void DictationBridge::ProcessCapturedAudio(const int16_t* input,
+                                           uint32_t frames,
+                                           uint32_t sample_rate) {
+  if (!input || frames == 0) return;
+
+  const int16_t* processed = input;
+  std::vector<int16_t> cleaned;
+  if (echo_cancellation_enabled_.load(std::memory_order_relaxed)) {
+    cleaned.resize(frames);
+    echo_canceller_.ProcessCapture(input, cleaned.data(), frames);
+    processed = cleaned.data();
+  }
+
+  auto* encoder = static_cast<ma_encoder*>(ma_encoder_);
+  if (encoder) {
+    ma_encoder_write_pcm_frames(encoder, processed, frames, nullptr);
+  }
+
+  if (stream_pcm_enabled_.load(std::memory_order_relaxed)) {
+    constexpr size_t kStreamChunkBytes = 3200;  // ~100 ms at 16 kHz mono Int16
+    std::vector<uint8_t>* ready_chunk = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(pcm_mutex_);
+      const auto* bytes = reinterpret_cast<const uint8_t*>(processed);
+      pcm_accumulator_.insert(pcm_accumulator_.end(), bytes,
+                              bytes + frames * sizeof(int16_t));
+      if (pcm_accumulator_.size() >= kStreamChunkBytes) {
+        ready_chunk = new std::vector<uint8_t>();
+        ready_chunk->swap(pcm_accumulator_);
+      }
+    }
+    if (ready_chunk) {
+      if (!main_window_ ||
+          !PostMessageW(main_window_, WM_TSUKIKO_AUDIO_CHUNK, 0,
+                        reinterpret_cast<LPARAM>(ready_chunk))) {
+        delete ready_chunk;
+      }
+    }
+  }
+
+  PushAudioFrames(processed, frames, sample_rate);
+}
+
+void DictationBridge::FlushPcmAccumulator() {
+  std::vector<uint8_t>* trailing = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(pcm_mutex_);
+    if (!pcm_accumulator_.empty()) {
+      trailing = new std::vector<uint8_t>();
+      trailing->swap(pcm_accumulator_);
+    }
+  }
+  if (trailing) {
+    if (!main_window_ ||
+        !PostMessageW(main_window_, WM_TSUKIKO_AUDIO_CHUNK, 0,
+                      reinterpret_cast<LPARAM>(trailing))) {
+      delete trailing;
+    }
+  }
+}
+
 void DictationBridge::PushAudioFrames(const int16_t* samples, uint32_t frames,
                                       uint32_t sample_rate) {
   if (!samples || frames == 0 || sample_rate == 0) return;
@@ -2216,6 +2418,72 @@ bool DictationBridge::PressReturn() {
       SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT)) == inputs.size();
   if (sent) pasted_window_ = nullptr;
   return sent;
+}
+
+std::string DictationBridge::TypeStreamingText(const std::string& text,
+                                               std::optional<int> target_id,
+                                               bool require_target) {
+  if ((hud_ && hud_->editing()) || text.empty()) return "failed";
+  HWND front = GetForegroundWindow();
+  if (!front || front == main_window_ ||
+      (panel_ && front == panel_->handle()) ||
+      (hud_ && front == hud_->handle())) {
+    return "focus";
+  }
+  if (require_target) {
+    if (!target_id) return "focus";
+    auto found = paste_targets_.find(*target_id);
+    if (found == paste_targets_.end() || found->second.top != front) {
+      return "focus";
+    }
+  }
+
+  std::wstring wtext = Utf8ToWide(text);
+  if (wtext.empty()) return "failed";
+
+  std::vector<INPUT> inputs;
+  inputs.reserve(wtext.size() * 2);
+  for (wchar_t ch : wtext) {
+    INPUT down = {};
+    down.type = INPUT_KEYBOARD;
+    down.ki.wScan = static_cast<WORD>(ch);
+    down.ki.dwFlags = KEYEVENTF_UNICODE;
+    down.ki.dwExtraInfo = kOurInput;
+    inputs.push_back(down);
+
+    INPUT up = down;
+    up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+    inputs.push_back(up);
+  }
+  const UINT sent =
+      SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+  if (sent == inputs.size()) {
+    pasted_window_ = front;
+    return "pasted";
+  }
+  return "failed";
+}
+
+void DictationBridge::RetargetPasteTarget(int target_id) {
+  auto found = paste_targets_.find(target_id);
+  if (found == paste_targets_.end()) return;
+  HWND top = GetForegroundWindow();
+  if (!top || top == main_window_ ||
+      (panel_ && top == panel_->handle()) ||
+      (hud_ && top == hud_->handle())) {
+    return;
+  }
+  GUITHREADINFO info = {sizeof(info)};
+  DWORD thread = GetWindowThreadProcessId(top, nullptr);
+  HWND focus = GetGUIThreadInfo(thread, &info) ? info.hwndFocus : nullptr;
+  found->second = PasteTarget{top, focus};
+  if (DictationChannel()) {
+    flutter::EncodableMap map;
+    map[flutter::EncodableValue("id")] = flutter::EncodableValue(target_id);
+    map[flutter::EncodableValue("field")] = flutter::EncodableValue(std::string("unknown"));
+    DictationChannel()->InvokeMethod(
+        "pasteTargetChanged", std::make_unique<flutter::EncodableValue>(map));
+  }
 }
 
 void DictationBridge::RestoreClipboard() {

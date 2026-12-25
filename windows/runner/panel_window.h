@@ -24,9 +24,14 @@ class HudWindow {
   void ReleaseEditor();
   std::function<void()> on_editor_closed;
   void SetQueue(bool queued);
+  void SetStreaming(bool active, bool overlay, bool paused, const std::string& text);
   void SetMode(const std::string& mode);
   const std::string& mode() const { return mode_; }
-  bool floating() const { return mode_ == "panel" || mode_ == "timer"; }
+  bool shows_streaming_card() const {
+    return !editing_ && streaming_ &&
+           (streaming_overlay_ || streaming_paused_ || !streaming_text_.empty());
+  }
+  bool floating() const { return mode_ == "panel" || mode_ == "timer" || shows_streaming_card(); }
   void FinishEditing(bool save);
   void ResetPosition();
   void SetScale(double scale);
@@ -76,6 +81,10 @@ class HudWindow {
   bool moving_ = false;
   bool editing_ = false;
   bool queued_ = false;
+  bool streaming_ = false;
+  bool streaming_overlay_ = false;
+  bool streaming_paused_ = false;
+  std::string streaming_text_;
   bool dragging_ = false;
   bool visible_before_editing_ = false;
   HudPoint drag_origin_{};

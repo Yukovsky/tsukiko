@@ -13,7 +13,9 @@ import '../platform/os.dart';
 import '../core/settings.dart';
 
 import 'indicator_mode.dart';
+import 'streaming_session.dart';
 export 'indicator_mode.dart';
+export 'streaming_session.dart' show StreamingOutputMode, StreamingWindowBehavior;
 
 export 'dictated_text.dart' show tidyDictated;
 
@@ -370,6 +372,7 @@ class WhisperServer {
   bool get held => _holds > 0;
   int get port => _port;
   String get model => _model;
+  RecognitionEngine? get engine => _engine;
 
   /// Сколько осталось до выгрузки. null — сервер не поднят.
   Duration? get untilUnload {
@@ -985,6 +988,10 @@ class DictationSettings {
     this.speakerThreshold = 0.60,
     this.ownVoiceOnly = false,
     this.ownVoiceThreshold = 0.45,
+    this.streamingMode = false,
+    this.streamingOutput = StreamingOutputMode.overlay,
+    this.streamingWindowBehavior = StreamingWindowBehavior.pauseAndBuffer,
+    this.systemAudioCancellation = false,
   })  : indicatorMode = indicatorMode ?? (hud ? IndicatorMode.panel : IndicatorMode.off),
         hold = hold ?? Hotkey.holdDefault,
         toggle = toggle ?? Hotkey.toggleDefault,
@@ -1059,6 +1066,19 @@ class DictationSettings {
   /// но чаще режет своё.
   double ownVoiceThreshold;
 
+  /// Потоковая диктовка в реальном времени (только для потоковых моделей).
+  bool streamingMode;
+
+  /// Куда выводить текст в потоковом режиме: сразу в окно или в плавающую подложку.
+  StreamingOutputMode streamingOutput;
+
+  /// Поведение при переключении окна во время живой печати.
+  StreamingWindowBehavior streamingWindowBehavior;
+
+  /// Вычитание системного аудио Mac (эхоподавление VoiceProcessingIO), чтобы
+  /// диктовать поверх видео или музыки без постановки на паузу.
+  bool systemAudioCancellation;
+
   static File get _file => File(os.join(supportDir, 'dictation.json'));
 
   static DictationSettings load() {
@@ -1094,6 +1114,14 @@ class DictationSettings {
         ownVoiceOnly: (j['ownVoiceOnly'] as bool?) ?? false,
         ownVoiceThreshold:
             (j['ownVoiceThreshold'] as num?)?.toDouble() ?? 0.45,
+        streamingMode: (j['streamingMode'] as bool?) ?? false,
+        streamingOutput:
+            StreamingOutputMode.fromString(j['streamingOutput'] as String?),
+        streamingWindowBehavior: StreamingWindowBehavior.fromString(
+          j['streamingWindowBehavior'] as String?,
+        ),
+        systemAudioCancellation:
+            (j['systemAudioCancellation'] as bool?) ?? false,
       );
     } catch (_) {
       return DictationSettings();
@@ -1133,6 +1161,10 @@ class DictationSettings {
         'speakerThreshold': speakerThreshold,
         'ownVoiceOnly': ownVoiceOnly,
         'ownVoiceThreshold': ownVoiceThreshold,
+        'streamingMode': streamingMode,
+        'streamingOutput': streamingOutput.name,
+        'streamingWindowBehavior': streamingWindowBehavior.name,
+        'systemAudioCancellation': systemAudioCancellation,
       });
     } catch (e) {
       stderr.writeln('tsukiko: не удалось сохранить настройки диктовки — $e');

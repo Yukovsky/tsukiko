@@ -99,6 +99,10 @@ class NativeBridge {
   final _shown = StreamController<void>.broadcast();
   final _hidden = StreamController<void>.broadcast();
   final _hudActions = StreamController<String>.broadcast();
+  final _audioChunks = StreamController<Uint8List>.broadcast();
+  Stream<Uint8List> get audioChunks => _audioChunks.stream;
+  final _pasteTargets = StreamController<MarkedTarget>.broadcast();
+  Stream<MarkedTarget> get pasteTargets => _pasteTargets.stream;
   final _systemSleep = StreamController<void>.broadcast();
   final _systemWake = StreamController<void>.broadcast();
 
@@ -163,6 +167,14 @@ class NativeBridge {
         _hidden.add(null);
       case 'hud':
         _hudActions.add(call.arguments as String);
+      case 'audioChunk':
+        final bytes = call.arguments;
+        if (bytes is Uint8List && bytes.isNotEmpty) {
+          _audioChunks.add(bytes);
+        }
+      case 'pasteTargetChanged':
+        final target = MarkedTarget.parse(call.arguments);
+        if (target != null) _pasteTargets.add(target);
       case 'hudMode':
         _hudModes.add(call.arguments as String);
       case 'hudLayout':
@@ -253,6 +265,12 @@ class NativeBridge {
     IndicatorMode mode = IndicatorMode.panel,
     bool enter = false,
     bool fieldHint = false,
+    int? target,
+    FieldState field = FieldState.unknown,
+    bool streaming = false,
+    bool streamingOverlay = false,
+    bool streamingPaused = false,
+    String streamingText = '',
   }) {
     final l10n = currentL10n();
     return _channel.invokeMethod('hud', {
@@ -262,8 +280,18 @@ class NativeBridge {
       'processing': processing,
       'enter': enter,
       'fieldHint': fieldHint,
+      'target': target,
+      'field': field.name,
+      'streaming': streaming,
+      'streamingOverlay': streamingOverlay,
+      'streamingPaused': streamingPaused,
+      'streamingText': streamingText,
       'labels': {
         'fieldHint': l10n.hudFieldHint,
+        'fieldUnknown': l10n.hudFieldUnknown,
+        'fieldSaved': l10n.hudFieldSaved,
+        'retarget': l10n.hudRetarget,
+        'retargetHelp': l10n.hudRetargetHelp,
         'queueTitle': l10n.hudQueueCount(
           hudBacklogCount(state, pending, processing),
         ),
@@ -373,10 +401,54 @@ class NativeBridge {
   Future<void> setServerMarks(List<String> marks) =>
       _channel.invokeMethod('serverMarks', {'marks': marks});
 
-  Future<String?> startRecording() => _channel.invokeMethod<String>('record');
+  Future<String?> startRecording({
+    bool echoCancellation = false,
+    bool streamPcm = false,
+  }) {
+    if (!echoCancellation && !streamPcm) {
+      return _channel.invokeMethod<String>('record');
+    }
+    return _channel.invokeMethod<String>('record', {
+      'echoCancellation': echoCancellation,
+      'streamPcm': streamPcm,
+    });
+  }
+
+  /// Pre-warm (or release) the native AEC audio engine in the background so mic
+  /// startup with system audio cancellation is near-instant.
+  Future<void> prewarmAudio({required bool echoCancellation}) async {
+    try {
+      await _channel.invokeMethod<void>('prewarmAudio', {
+        'echoCancellation': echoCancellation,
+      });
+    } on MissingPluginException {
+      // Optional optimization; platforms without a pre-warm step ignore it.
+    }
+  }
 
   Future<String?> stopRecording() =>
       _channel.invokeMethod<String>('stopRecord');
+
+  /// Потоковая печать короткого фрагмента прямо в активное/зафиксированное окно
+  /// без использования буфера обмена. Возвращает [PasteOutcome.pasted],
+  /// [PasteOutcome.focusLost] (пользователь переключил окно) или [PasteOutcome.failed].
+  Future<PasteOutcome> typeStreamingText(
+    String text, {
+    int? target,
+    bool requireTarget = true,
+  }) async {
+    try {
+      return PasteOutcome.parse(
+        await _channel.invokeMethod<Object>('typeText', {
+          'text': text,
+          'target': ?target,
+          'requireTarget': requireTarget,
+        }),
+      );
+    } on MissingPluginException {
+      return PasteOutcome.failed;
+    }
+  }
 
   Future<double> level() async =>
       await _channel.invokeMethod<double>('level') ?? 0;
@@ -425,11 +497,24 @@ class NativeBridge {
     }
   }
 
+  Future<void> forgetTarget(int? target) async {
+    if (target == null) return;
+    try {
+      await _channel.invokeMethod<void>('forgetTarget', {'target': target});
+    } on MissingPluginException {
+      // Прежние сборки и Windows освобождают цели на родной стороне.
+    }
+  }
+
   Future<bool> insert(String text, {int? target}) async =>
       await insertChecked(text, target: target) == PasteOutcome.pasted;
 
   /// Как [insert], но различает «вставить нечем» и «курсор был не в поле».
-  Future<PasteOutcome> insertChecked(String text, {int? target}) async {
+  Future<PasteOutcome> insertChecked(
+    String text, {
+    int? target,
+    bool requireTarget = false,
+  }) async {
     final previous = _pasteReady;
     final ready = Completer<void>();
     _pasteReady = ready.future;
@@ -440,6 +525,7 @@ class NativeBridge {
         await _channel.invokeMethod<Object>('paste', {
           'text': text,
           'target': ?target,
+          'requireTarget': requireTarget,
         }),
       );
       sent = outcome == PasteOutcome.pasted;

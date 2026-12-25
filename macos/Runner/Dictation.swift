@@ -397,6 +397,7 @@ final class DictationBridge: NSObject {
   private var pendingTicket = 0
 
   private var recorder: AVAudioRecorder?
+  private let audioCapture = AudioCaptureSession()
   private var recordStartedAt: Date?
   private var micHeard = false
   private var recordURL: URL?
@@ -417,9 +418,11 @@ final class DictationBridge: NSObject {
       onStop: { [weak self] in self?.channel?.invokeMethod("hud", arguments: "stop") },
       onAbort: { [weak self] in self?.channel?.invokeMethod("hud", arguments: "abort") },
       onClearQueue: { [weak self] in self?.channel?.invokeMethod("hud", arguments: "clearQueue") },
-      onRecord: { [weak self] in self?.channel?.invokeMethod("hud", arguments: "record") })
+      onRecord: { [weak self] in self?.channel?.invokeMethod("hud", arguments: "record") },
+      onCopy: { [weak self] in self?.channel?.invokeMethod("hud", arguments: "copy") })
     hud.onModeChanged = { [weak self] mode in self?.channel?.invokeMethod("hudMode", arguments: mode) }
     hud.onStatusChanged = { [weak self] active in self?.panel.setRecordingIndicator(active) }
+    hud.onRetarget = { [weak self] id in self?.retarget(id) }
     hud.levelSource = { [weak self] in self?.currentLevel() ?? 0 }
     hud.liveSource = { [weak self] in self?.micLive() ?? true }
     return hud
@@ -614,9 +617,20 @@ final class DictationBridge: NSObject {
       NSApp.terminate(nil)
       reply(nil)
     case "record":
-      startRecording(reply)
+      let echoCancellation = (args?["echoCancellation"] as? Bool) ?? false
+      let streamPcm = (args?["streamPcm"] as? Bool) ?? false
+      startRecording(echoCancellation: echoCancellation, streamPcm: streamPcm, reply)
+    case "prewarmAudio":
+      let echoCancellation = (args?["echoCancellation"] as? Bool) ?? false
+      audioCapture.prewarm(echoCancellation: echoCancellation)
+      reply(nil)
     case "stopRecord":
       reply(stopRecording())
+    case "typeText":
+      let text = (args?["text"] as? String) ?? ""
+      let targetId = args?["target"] as? Int
+      let requireTarget = (args?["requireTarget"] as? Bool) ?? true
+      reply(typeStreamingText(text, targetId: targetId, requireTarget: requireTarget).reply)
     case "level":
       reply(currentLevel())
     case "paste":
@@ -625,16 +639,23 @@ final class DictationBridge: NSObject {
       // нечем и некуда: надиктованный текст пропадал вместе с буфером,
       // который через 0,4 с возвращался к прежнему содержимому.
       let text = (args?["text"] as? String) ?? ""
-      guard let id = args?["target"] as? Int, var target = targets.removeValue(forKey: id) else {
-        reply(paste(text).reply); return
+      if let id = args?["target"] as? Int {
+        guard let target = targets.removeValue(forKey: id) else {
+          reply(PasteResult.focus.reply); return
+        }
+        // Возвращаемся даже после «не поле»: оценка могла быть неточной.
+        returnTo(target) { [weak self] in
+          guard let self else { reply(false); return }
+          self.paste(text, expecting: target) { reply($0.reply) }
+        }
+      } else if (args?["requireTarget"] as? Bool) == true {
+        reply(PasteResult.focus.reply)
+      } else {
+        paste(text) { reply($0.reply) }
       }
-      // Курсор был не в поле, а плашка просила его поставить: смотрим, не
-      // поставили ли. Нет — вслепую не вставляем и фокус не трогаем.
-      if target.field == .no {
-        refresh(&target)
-        if target.field == .no { reply(PasteResult.focus.reply); return }
-      }
-      returnTo(target) { [weak self] in reply(self?.paste(text, expecting: target).reply ?? false) }
+    case "forgetTarget":
+      if let id = args?["target"] as? Int { targets.removeValue(forKey: id) }
+      reply(nil)
     case "pressReturn":
       reply(pressReturn())
     case "markTarget":
@@ -647,7 +668,12 @@ final class DictationBridge: NSObject {
       reply(nil)
     case "hud":
       hud.setMode((args?["mode"] as? String) ?? "panel")
-      hud.updateQueue(pending: (args?["pending"] as? Int) ?? 0, processing: (args?["processing"] as? Bool) ?? false, enter: (args?["enter"] as? Bool) ?? false, fieldHint: (args?["fieldHint"] as? Bool) ?? false, labels: (args?["labels"] as? [String: String]) ?? [:])
+      hud.updateQueue(pending: (args?["pending"] as? Int) ?? 0, processing: (args?["processing"] as? Bool) ?? false, enter: (args?["enter"] as? Bool) ?? false, fieldHint: (args?["fieldHint"] as? Bool) ?? false, labels: (args?["labels"] as? [String: String]) ?? [:], target: args?["target"] as? Int, field: (args?["field"] as? String) ?? "unknown")
+      hud.updateStreaming(
+        active: (args?["streaming"] as? Bool) ?? false,
+        overlay: (args?["streamingOverlay"] as? Bool) ?? false,
+        paused: (args?["streamingPaused"] as? Bool) ?? false,
+        text: (args?["streamingText"] as? String) ?? "")
       switch (args?["state"] as? String) ?? "" {
       case "recording": hud.show()
       case "transcribing": hud.transcribing()
@@ -1173,24 +1199,65 @@ final class DictationBridge: NSObject {
 
   // MARK: запись
 
-  private func startRecording(_ reply: @escaping FlutterResult) {
+  private func startRecording(
+    echoCancellation: Bool = false,
+    streamPcm: Bool = false,
+    _ reply: @escaping FlutterResult
+  ) {
     AVCaptureDevice.requestAccess(for: .audio) { granted in
       DispatchQueue.main.async {
         guard granted else {
           reply(nil)
           return
         }
-        reply(self.beginRecording())
+        self.beginRecording(echoCancellation: echoCancellation, streamPcm: streamPcm, reply)
       }
     }
   }
 
-  /// Пишем сразу в 16 кГц моно 16 бит — ровно то, что читает whisper.
-  /// Ни afconvert, ни ffmpeg на пути диктовки не нужны.
-  private func beginRecording() -> String? {
+  /// Пишем сразу в 16 кГц моно 16 бит — ровно то, что читает whisper и NeMo.
+  /// При включённом вычитании системного аудио или потоковой диктовке используем
+  /// прогретый AVAudioEngine (VoiceProcessingIO + живые PCM-чанки); иначе AVAudioRecorder.
+  private func beginRecording(
+    echoCancellation: Bool = false,
+    streamPcm: Bool = false,
+    _ reply: @escaping FlutterResult
+  ) {
     stopRecorder()
     let url = URL(fileURLWithPath: NSTemporaryDirectory())
       .appendingPathComponent("tsukiko-\(UUID().uuidString).wav")
+
+    if echoCancellation || streamPcm {
+      audioCapture.startAsync(
+        url: url,
+        echoCancellation: echoCancellation,
+        streamPcm: streamPcm,
+        onPcmChunk: streamPcm ? { [weak self] data in
+          DispatchQueue.main.async {
+            self?.channel?.invokeMethod(
+              "audioChunk",
+              arguments: FlutterStandardTypedData(bytes: data))
+          }
+        } : nil
+      ) { [weak self] error in
+        guard let self else { reply(nil); return }
+        if let error {
+          NSLog("tsukiko: AVAudioEngine capture failed (\(error.localizedDescription)), falling back to AVAudioRecorder")
+          reply(self.beginFallbackRecorder(url: url))
+        } else {
+          self.recordURL = url
+          self.recordStartedAt = Date()
+          self.micHeard = false
+          reply(url.path)
+        }
+      }
+      return
+    }
+
+    reply(beginFallbackRecorder(url: url))
+  }
+
+  private func beginFallbackRecorder(url: URL) -> String? {
     let settings: [String: Any] = [
       AVFormatIDKey: Int(kAudioFormatLinearPCM),
       AVSampleRateKey: 16000.0,
@@ -1221,6 +1288,7 @@ final class DictationBridge: NSObject {
   }
 
   private func stopRecorder() {
+    audioCapture.stop()
     recorder?.stop()
     recorder = nil
     recordStartedAt = nil
@@ -1235,9 +1303,16 @@ final class DictationBridge: NSObject {
   /// Секунда нулей тоже считается: выключенный микрофон не должен вешать панель.
   private func micLive() -> Bool {
     if micHeard { return true }
-    guard let rec = recorder, rec.isRecording else { return false }
-    rec.updateMeters()
-    if rec.averagePower(forChannel: 0) > -150
+    let power: Double
+    if audioCapture.isRecording {
+      power = audioCapture.averagePowerDb
+    } else if let rec = recorder, rec.isRecording {
+      rec.updateMeters()
+      power = Double(rec.averagePower(forChannel: 0))
+    } else {
+      return false
+    }
+    if power > -150
       || Date().timeIntervalSince(recordStartedAt ?? Date()) >= 1 { micHeard = true }
     return micHeard
   }
@@ -1249,11 +1324,18 @@ final class DictationBridge: NSObject {
   /// Это не AGC: усиление сигнала не трогаем, иначе крик и шёпот выглядели
   /// бы одинаково. Двигаем только точку отсчёта и берём окно под речь.
   private func currentLevel() -> Double {
-    guard let rec = recorder, rec.isRecording else { return 0 }
-    rec.updateMeters()
+    let rawDb: Double
+    if audioCapture.isRecording {
+      rawDb = audioCapture.averagePowerDb
+    } else if let rec = recorder, rec.isRecording {
+      rec.updateMeters()
+      rawDb = Double(rec.averagePower(forChannel: 0))
+    } else {
+      return 0
+    }
     // Ниже −60 дБ считать нечего: это уже не комната, а цифровая тишина,
     // и фон, уехавший туда, растянул бы шкалу до бессмыслицы.
-    let db = max(-60, Double(rec.averagePower(forChannel: 0)))
+    let db = max(-60, rawDb)
     let now = Date()
     let dt = min(0.25, now.timeIntervalSince(meterAt ?? now.addingTimeInterval(-1.0 / 30)))
     meterAt = now
@@ -1303,8 +1385,7 @@ final class DictationBridge: NSObject {
   /// тогда ведём себя как раньше и не блокируем.
   private enum FieldState: String { case yes, no, unknown }
 
-  /// Ответ на `paste`: true — нажато, false — вставить нечем,
-  /// "focus" — фокус не в поле цели, ⌘V вслепую не слали.
+  /// true — ⌘V отправлено; focus — курсор был не в том поле; false — нет прав или сбой.
   private enum PasteResult {
     case pasted, failed, focus
     var reply: Any {
@@ -1341,6 +1422,8 @@ final class DictationBridge: NSObject {
   ]
   private static let chromiumFrameworks = [
     "Electron", "Chromium", "Google Chrome", "Microsoft Edge", "Brave Browser", "Arc",
+    // Codex поставляет Chromium под своим именем (в том числе внутри ChatGPT.app).
+    "Codex",
   ]
   private var chromiumPids: [pid_t: Bool] = [:]
   private var preparedPids: Set<pid_t> = []
@@ -1411,15 +1494,19 @@ final class DictationBridge: NSObject {
     return (element, window, Self.classify(element, chromium: chromium))
   }
 
-  /// Цель теперь в поле того же приложения — взять новое поле и курсор.
-  private func refresh(_ target: inout PasteTarget) {
-    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid else { return }
-    let now = readFocus(target.pid)
-    guard now.state == .yes, let element = now.element else { return }
-    target.element = element
-    target.window = now.window ?? target.window
-    target.range = Self.attribute(element, kAXSelectedTextRangeAttribute)
-    target.field = .yes
+  /// Меняем цель только явной кнопкой на неактивирующей плашке.
+  /// Номер принадлежит конкретной записи; начавшуюся доставку менять уже нельзя.
+  private func retarget(_ id: Int) {
+    guard targets[id] != nil, AXIsProcessTrusted(),
+      let app = NSWorkspace.shared.frontmostApplication,
+      app.processIdentifier != getpid() else { return }
+    let focus = readFocus(app.processIdentifier)
+    guard focus.state != .no else { return }
+    targets[id] = PasteTarget(
+      pid: app.processIdentifier, window: focus.window, element: focus.element,
+      range: focus.element.flatMap { Self.attribute($0, kAXSelectedTextRangeAttribute) },
+      field: focus.state)
+    channel?.invokeMethod("pasteTargetChanged", arguments: ["id": id, "field": focus.state.rawValue])
   }
 
   /// Перед ⌘V: фокус действительно в нужном поле? Блокируем только когда
@@ -1435,22 +1522,23 @@ final class DictationBridge: NSObject {
 
   /// Запомнить место вставки. [probe] — заодно определить, поле ли это
   /// (при unknown один повтор через 150 мс: дерево доступности строится не
-  /// сразу); тогда ответ — `{id, field}`, иначе просто номер. nil — запоминать
-  /// нечего: впереди мы сами или нет «Универсального доступа».
+  /// сразу); тогда ответ — `{id, field}`, иначе просто номер.
   private func markTarget(probe: Bool, then reply: @escaping (Any?) -> Void) {
-    guard AXIsProcessTrusted(), let app = NSWorkspace.shared.frontmostApplication,
-      app.processIdentifier != getpid()
+    guard AXIsProcessTrusted(), let app = NSWorkspace.shared.frontmostApplication
     else { return reply(nil) }
     let pid = app.processIdentifier
-    var focus = readFocus(pid)
+    // При остановке из нашей панели пока нет внешней цели. Оставляем номер,
+    // чтобы её можно было явно выбрать кнопкой во время расшифровки.
+    var focus = pid == getpid()
+      ? (element: Optional<AXUIElement>.none, window: Optional<AXUIElement>.none, state: FieldState.no)
+      : readFocus(pid)
     func finish() {
       lastTarget += 1
       targets[lastTarget] = PasteTarget(
         pid: pid, window: focus.window, element: focus.element,
         range: focus.element.flatMap { Self.attribute($0, kAXSelectedTextRangeAttribute) },
         field: focus.state)
-      // Цели отменённых записей никто не заберёт — держим только свежие.
-      targets = targets.filter { $0.key > lastTarget - 16 }
+      // Dart освобождает цель при завершении или отмене задания.
       reply(probe ? ["id": lastTarget, "field": focus.state.rawValue] : lastTarget)
     }
     guard probe, focus.state == .unknown else { return finish() }
@@ -1483,14 +1571,20 @@ final class DictationBridge: NSObject {
         AXUIElementPerformAction(window, kAXRaiseAction as CFString)
         AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
       }
-      if let element = target.element {
+      // Контейнер Chromium ещё не является полем: его фокусировка может
+      // убрать курсор из редактора, который приложение восстановило само.
+      if let element = target.element, target.field == .yes || target.range != nil {
         AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         if let range = target.range {
           AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, range)
         }
       }
-      // Пауза, чтобы фокус дошёл до поля раньше нажатия.
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: then)
+      // Ждём реального окна и поля, а не только активации приложения.
+      func settled(_ tries: Int) {
+        if tries == 0 || focusIsRight(target) { return then() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { settled(tries - 1) }
+      }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { settled(30) }
     }
     func wait(_ tries: Int) {
       if tries == 0 || NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid {
@@ -1527,17 +1621,15 @@ final class DictationBridge: NSObject {
   /// Возвращает, дошло ли дело до нажатия ⌘V. Иное значит, что текст
   /// в чужое окно не попал, и вызывающая сторона обязана этим заняться:
   /// показать неудачу и оставить текст хотя бы в буфере обмена.
-  @discardableResult
-  private func paste(_ text: String, expecting target: PasteTarget? = nil) -> PasteResult {
-    guard !hud.isEditing else { return .failed }
-    guard !text.isEmpty else { return .failed }
-    // Без «Универсального доступа» событие клавиши не доходит никуда.
-    // Проверяем до того, как трогать буфер: иначе мы бы затёрли чужую
-    // копию ради нажатия, которое всё равно не состоится.
-    guard AXIsProcessTrusted() else { return .failed }
+  private func paste(_ text: String, expecting target: PasteTarget? = nil,
+                     then reply: @escaping (PasteResult) -> Void) {
+    pasted = nil
+    guard !hud.isEditing, !text.isEmpty, AXIsProcessTrusted() else { reply(.failed); return }
+    guard let app = NSWorkspace.shared.frontmostApplication,
+      app.processIdentifier != getpid() else { reply(.focus); return }
     // Фокус вернули вслепую, не проверив, — и ⌘V мог уйти не в то поле.
     // Не слать: буфер тоже не трогаем, Dart сам положит текст последним.
-    if let target, !focusIsRight(target) { return .focus }
+    if let target, !focusIsRight(target) { reply(.focus); return }
     let pb = NSPasteboard.general
     let stillOurs = pendingRestoreChange != nil && pb.changeCount == pendingRestoreChange
     if !stillOurs { savedPasteboard = snapshot(pb) }
@@ -1555,7 +1647,7 @@ final class DictationBridge: NSObject {
       // Нажатие не состоялось: текст остаётся в буфере — вызывающая
       // сторона на это и рассчитывает, — а возвращать уже нечего.
       savedPasteboard = []
-      return .failed
+      reply(.failed); return
     }
 
     pasted = FrontWindow.current()
@@ -1563,7 +1655,7 @@ final class DictationBridge: NSObject {
     let work = DispatchWorkItem { [weak self] in self?.restorePasteboard() }
     pendingRestore = work
     DispatchQueue.main.asyncAfter(deadline: .now() + Self.clipboardRestoreDelay, execute: work)
-    return .pasted
+    reply(.pasted)
   }
 
   /// Что было впереди сразу после ⌘V: Enter уйдёт только туда же.
@@ -1666,10 +1758,55 @@ final class DictationBridge: NSObject {
     return true
   }
 
+  /// Потоковая печать короткого фрагмента прямо в активное/зафиксированное окно
+  /// через Unicode-события CGEvent — без использования буфера обмена.
+  private func typeStreamingText(_ text: String, targetId: Int?, requireTarget: Bool) -> PasteResult {
+    guard !hud.isEditing, !text.isEmpty, AXIsProcessTrusted() else { return .failed }
+    guard let app = NSWorkspace.shared.frontmostApplication,
+      app.processIdentifier != getpid() else { return .focus }
+
+    if requireTarget {
+      guard let targetId, let target = targets[targetId] else { return .focus }
+      guard app.processIdentifier == target.pid else { return .focus }
+      if let expectedWindow = target.window {
+        let now = readFocus(target.pid)
+        if let currentWindow = now.window, !CFEqual(expectedWindow, currentWindow) {
+          return .focus
+        }
+      }
+    }
+
+    let source = CGEventSource(stateID: .combinedSessionState)
+    source?.setLocalEventsFilterDuringSuppressionState(
+      [.permitLocalMouseEvents, .permitLocalKeyboardEvents],
+      state: .eventSuppressionStateSuppressionInterval)
+
+    let units = Array(text.utf16)
+    let chunkSize = 16
+    var offset = 0
+    while offset < units.count {
+      let end = min(offset + chunkSize, units.count)
+      var slice = Array(units[offset..<end])
+      guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+            let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
+      else { return .failed }
+      down.flags = []
+      up.flags = []
+      down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+      up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+      down.post(tap: .cgAnnotatedSessionEventTap)
+      up.post(tap: .cgAnnotatedSessionEventTap)
+      offset = end
+    }
+    pasted = FrontWindow.current()
+    return .pasted
+  }
+
   /// Enter после вставки. Сверяем, что впереди всё то же приложение и окно,
   /// что сразу после ⌘V: за паузу человек мог уйти, и тогда Enter попал бы
   /// в чужое поле. Возвращает, нажат ли он.
   private func pressReturn() -> Bool {
+    defer { pasted = nil }
     guard AXIsProcessTrusted(), !hud.isEditing, let was = pasted,
       let now = FrontWindow.current(), was.sameAs(now)
     else { return false }
@@ -1689,7 +1826,6 @@ final class DictationBridge: NSObject {
     up.flags = []
     down.post(tap: .cgAnnotatedSessionEventTap)
     up.post(tap: .cgAnnotatedSessionEventTap)
-    pasted = nil
     return true
   }
 
